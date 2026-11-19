@@ -1,0 +1,6 @@
+*.czi
+build/
+output/
+__pycache__/
+.DS_Store
+*.partial.*
