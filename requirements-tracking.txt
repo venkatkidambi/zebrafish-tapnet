@@ -1,0 +1,7 @@
+# PyTorch-only inference dependencies; install the pinned TAPNet package with
+# --no-deps (its default extra dependencies include the separate JAX stack).
+torch==2.15.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+dm-tree==0.1.10
+einshape==1.0
