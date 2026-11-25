@@ -2,8 +2,34 @@
 
 The active outputs are three independently interpolated frequency clips from
 `sine_frequency_sweep_somites_PSM.czi`. Conversion and splitting run entirely in
-C++17 and FFmpeg. Python is used only for optional motion auditing, tests, and
-the separate BootsTAPIR tracking stage.
+C++17 and FFmpeg. Python handles the separate BootsTAPIR tracking stage,
+motion/structure analyses, auditing, and tests.
+
+## Repository map
+
+| Location | Contents |
+| --- | --- |
+| `sine_frequency_sweep_somites_PSM.czi` | Original microscopy source; its location is retained for existing provenance and commands. |
+| [data/raw/force/](data/raw/force/README.txt) | Original actuator/force CSVs for 0.5, 1, and 2 Hz; metadata and checksum manifest. |
+| `config/` | Frequency segment definitions. |
+| `src/` | C++ CZI reader, splitting and video pipeline. |
+| `scripts/` | Tracking, analysis, presentation and verification tools. |
+| `tests/` | Pipeline and numerical validation. |
+| `output/frequency_split/` | Rendered frequency videos and acquisition/split metadata. |
+| `output/tracking/` | Dense TAP trajectories and overlays for all three frequencies. |
+| `output/clustering/`, `output/features/`, `output/cell_correspondence/` | Existing 0.5 Hz analyses and reports. |
+| `output/crowding/` | Descriptive point-spacing and exploratory tracking-grid diagnostics for 0.5 Hz. |
+| [output/tracking_bias/0p5_hz/](output/tracking_bias/0p5_hz/REPORT.txt) | Controlled image-shift and stationary-image audit confirming spatial grid bias in the tested 0.5 Hz tracks. |
+| `build/`, `checkpoints/`, `.venv/` | Local build products, model weights and Python environment. |
+
+The [force manifest](data/raw/force/manifest.json) maps each original export to
+its frequency video and trajectories. CSV row 1 contains JSON metadata; row 2
+contains column names. The files include position, force, raw sensor counts,
+tare/calibration details and timing fields. They are preserved byte-for-byte.
+Synchronization with the microscopy has not been established. All samples
+carry the export's force-extrapolation flag; see the accompanying data notes
+before quantitative force analysis. Future derived force results belong under
+`output/force/`.
 
 ## Current videos
 
@@ -348,6 +374,58 @@ Method references: [Google TAP repository](https://github.com/google-deepmind/ta
 [Google's dense BootsTAPIR example](https://github.com/google-deepmind/romo/blob/main/dense_tracks.py),
 [BootsTAP](https://bootstap.github.io/).
 
+## 0.5 Hz tracking-grid bias audit
+
+**The current 0.5 Hz tracks exhibit a substantial computational-grid bias.**
+The [audit report](output/tracking_bias/0p5_hz/REPORT.txt) and
+[comparison figure](output/tracking_bias/0p5_hz/bias_audit.png) document tests on
+384 original point IDs: four complete 9-by-9 patches plus 60 spread-out points.
+The unshifted rerun reproduces the saved tracks exactly. Each moving-video test
+retains all 379 interpolated inputs; comparisons use the 64 acquired times.
+
+The same physical queries were tracked after exact integer translations of
+the decoded 512-pixel input, then predictions were restored to source-image
+coordinates. The shifts below apply to both image axes. All units are original
+1920-pixel image coordinates; these discrepancies are consistency errors, not
+ground-truth biological errors.
+
+| Image translation | Median restored-position disagreement, all acquired times | Median disagreement near 2.027 s |
+| --- | ---: | ---: |
+| +30 px, half the coarse-grid period | 8.02 px | 12.01 px |
+| -30 px, opposite half-period | 7.95 px | 11.94 px |
+| +60 px, full coarse-grid period | 0.68 px | 0.56 px |
+
+Under half-period shifts, the 60-pixel clumping pattern changes phase by about
+160–173 degrees after coordinate restoration; a full-period shift changes it
+by less than 0.2 degrees near 2.027 s. This supports clumping tied to the
+computational grid. The measured coarse feature grid is 32-by-32, corresponding
+to a 60-source-pixel period. High confidence does not eliminate this bias:
+requiring both predictions' scores to exceed 0.99 retains about 79–80% of
+half-shift point-frames and leaves approximately 8.1-pixel median disagreement.
+A repeated-still-image control also produces 1.66-pixel median apparent motion.
+
+Consequently, cell-scale crowding, local strain, non-affinity and motion/structure
+associations derived from these tracks require revalidation before biological
+interpretation. This audit does not determine which moving-video prediction is
+correct, rule out real tissue deformation, or quantify bias at 1 or 2 Hz.
+Reflection padding changes border context; interior-point sensitivity and the
+larger full-period shift support the grid explanation but cannot isolate a
+single network operation. Existing outputs and the C++ pipeline are preserved.
+
+The GPU audit took 273.9 seconds, reusing features across point batches. Compact
+NPZs, settings, hashes, per-frame metrics, sensitivity results and independent
+verification are saved beside the report. Reproduce without full dense tracking:
+
+```sh
+make test-tracking-bias
+.venv/bin/python scripts/audit_tracking_bias.py --output output/tracking_bias/new_0p5_hz
+.venv/bin/python scripts/verify_tracking_bias.py output/tracking_bias/new_0p5_hz
+```
+
+The first script resumes only matching code/settings. The verifier checks
+coordinates, input/output hashes, baseline reproduction and numerical summaries;
+it also checks supplemental sensitivity results when present.
+
 ## 0.5 Hz kinematic analysis
 
 The completed analysis uses only `output/tracking/0p5_hz` and no cell/nuclear
@@ -634,6 +712,33 @@ removal, equal-cell aggregation and covariate adjustment. The independent audit
 checks 97,360 point/image joins, all saved matching calipers, 296 direct and 170
 adjusted effects, and input/code/artifact hashes. The C++ suite has 17 tests,
 including exact raw16 plane-offset export and overwrite protection.
+
+## Spatial point crowding (0.5 Hz)
+
+`rtk proxy .venv/bin/python scripts/spatial_crowding.py` audits saved acquired-frame
+coordinates without rerunning inference; it requires a fresh `output/crowding/0p5_hz/`.
+It measures nearest, eighth and 32nd neighbor spacing, close-point fractions,
+fixed initial grid-edge contraction and existing coarse affine area change.
+A constant always-visible cohort controls visibility changes. Results include
+CSV/NPZ data, a figure/PDF, provenance and 1,024 independent brute-force neighbor
+checks. Processing takes a few seconds.
+
+At 2.027s, median nearest spacing falls from 7.65 to 4.70px and the fraction
+within 4px of another point rises from 4.08% to 31.81%. The median 32nd-neighbor
+distance changes much less (25.34 to 24.11px). This establishes crowding in the
+predicted cloud, not biological clustering: the initial samples were a regular
+grid, and tracking irregularity can shorten nearest distances without bulk
+compression. Earlier motion-response clustering tested a different question.
+
+An exploratory Fourier diagnostic finds a strong 60px repeating pattern in
+both image axes near the crowding maximum, consistent in scale with the model's
+initial 32x32 feature grid over the 1920x1920 source. The coordinate-phase
+distribution also concentrates near the corresponding grid-cell centers.
+This raises a specific concern about tracking-grid bias; it does not establish
+causation. A translated-image control, with unchanged physical query points
+mapped back into the original frame, is the next discriminating check before
+interpreting the clumps or fine-scale mechanics biologically. All diagnostic
+periods (8/15/30/60/120px) are retained; no clustering significance is claimed.
 
 ## CZI support and data interpretation
 
