@@ -1,61 +1,249 @@
-# CZI → interpolated video → dense TAP tracking
+# CZI frequency clips and dense point tracking
 
-A small C++17 / FFmpeg converter built for `sine_frequency_sweep_somites_PSM.czi`.
-Reads the CZI directly, applies its channel display settings, interpolates frames,
-and streams RGB to a separate FFmpeg process. No intermediate TIFF/PNG sequence,
-Python runtime, OpenCV dependency, or neural model is needed for conversion.
-The optional tracking stage below uses Python, PyTorch and Google's BootsTAPIR.
+The active outputs are three independently interpolated frequency clips from
+`sine_frequency_sweep_somites_PSM.czi`. Conversion and splitting run entirely in
+C++17 and FFmpeg. Python is used only for optional motion auditing, tests, and
+the separate BootsTAPIR tracking stage.
 
-## Dense tracking result
+## Current videos
 
-**Video:** [output/sine_frequency_sweep_somites_PSM_tracked.mp4](output/sine_frequency_sweep_somites_PSM_tracked.mp4)
+| Nominal stimulus | Original frames, inclusive and zero-based | Acquisition interval | Video frames | Playback duration |
+| --- | --- | --- | --- | --- |
+| [0.5 Hz](output/frequency_split/0p5_hz.mp4) | 0–63 | 0.000000–9.122331 s | 379 | 9.146464 s |
+| [1 Hz](output/frequency_split/1_hz.mp4) | 65–99 | 9.411945–14.335388 s | 205 | 4.947577 s |
+| [2 Hz](output/frequency_split/2_hz.mp4) | 101–118 | 14.625013–17.086718 s | 103 | 2.485840 s |
 
-The completed run tracks **2,497 persistent 2D points** on the fluorescent tissue
-across **132 original CZI time points**, then draws them on the existing
-**1920 × 1920, 60 fps, 787-frame video**. It uses the official **BootsTAPIR v2**
-weights with 512 × 512 inference and 16-point query batches on the Apple M3 Pro
-GPU. Model inference and track assembly took 104.1 seconds in this run, excluding
-decoding, loading the model, rendering, and validation.
+All three are **1920 × 1920**, with the CZI's original green/red channel display
+mapping and **6× linear intensity interpolation**. Their frame rates are about
+**41.43 fps**, matching acquisition time rather than the former 10-fps source /
+60-fps display playback. Each clip's final duration includes one display-frame
+interval after its final source observation.
 
-Points have a fixed ID and color. Predictions flagged as uncertain/occluded or
-outside the image are hidden. There is no re-seeding to make the cloud appear
-denser after points are lost. At the final source frame, 1,264/2,497 points pass
-the model's reliability rule; 1,055 pass it on every source frame. Overall,
-86.65% of point/frame predictions pass. These are confidence statistics, **not
-measured tracking accuracy**.
+The protocol had **five cycles per frequency**, nominally lasting 10, 5, and
+2.5 seconds. The available clean 0.5 Hz interval is only 9.12 seconds: the
+recording does not provide a complete ten-second steady 0.5 Hz interval before
+the switch. Missing observations have not been padded or fabricated.
 
-### Research and method choice (2026-11-24)
+Frames **64 and 100** are omitted as switch-boundary guards. Frames **119–131**
+are omitted as the stationary ending. Frame 118 is retained as the last 2 Hz
+endpoint. The inferred settling boundary is ambiguous by about one acquired
+frame (0.145 seconds). Frequency labels describe the observed regimes; these
+are not independently timestamped actuator switch events.
 
-Google's [TAP repository](https://github.com/google-deepmind/tapnet) contains a
-family of trackers: the original TAP-Net baseline, TAPIR, BootsTAPIR, TAPNext,
-and TAPNext++. BootsTAPIR is the selected model for this short, offline, dense
-run. It permits bounded point batches sharing one set of video features, and
-Google's own [dense tracking implementation](https://github.com/google-deepmind/romo/blob/main/dense_tracks.py)
-uses BootsTAPIR at 512 × 512 with 10,000 queries. This is a practical starting
-point for this machine and sequence, not a demonstrated optimum for microscopy.
+The fresh dense tracking run uses **every frame of these interpolated MP4s**,
+with an **8-pixel tissue grid**, approximately four times the previous point
+density. Its outputs are under `output/tracking/`; the untracked frequency
+videos and split/audit metadata are preserved. Previous full-sequence tracking
+results and movies were removed before this run.
 
-[BootsTAP](https://bootstap.github.io/) improves TAPIR using training on unlabeled
-real videos. The official TAP repository recommends 512 × 512 as a useful
-BootsTAPIR inference resolution. [TAPNext++](https://tap-next-plus-plus.github.io/)
-is a newer online alternative designed for long sequences and re-detection;
-its [implementation](https://github.com/google-deepmind/tapnet/blob/ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b/tapnet/tapnext/tapnext_torch.py)
-combines image and query tokens in transformer blocks. Increasing the point
-count consequently adds attention work. It was researched but not benchmarked
-on this sequence; no claim of superiority over it is made here.
+## Build and reproduce
 
-The pipeline uses the original 132 observations, exported losslessly as rendered
-RGB with FFV1. It does **not** feed the five synthetic intensity blends between
-observations into the model. At display frame `6*t`, the overlay uses source
-prediction `t`; between them it linearly interpolates coordinates only when
-both endpoints pass the confidence rule. The final source prediction is at
-display frame 786. The video legend identifies interpolated display positions.
-This interpolation is for viewing, not an extra measurement of tissue motion.
+Requires a C++17 compiler, Make, libxml2 development headers and `xml2-config`,
+plus FFmpeg/FFprobe on PATH. On macOS, use the Xcode Command Line Tools and an
+FFmpeg installation. No Python runtime or image-processing library is required
+for the production conversion.
 
-### Dense tracking setup and commands
+```sh
+make
+make split
+make test
+```
 
-The tested environment is Python 3.14, PyTorch 2.15.0 and macOS/Apple Silicon.
-FFmpeg and FFprobe must be on PATH. The converter retains its independent C++
-build and does not need the Python dependencies.
+`make split` executes:
+
+```sh
+build/czi-video sine_frequency_sweep_somites_PSM.czi output/frequency_split \
+  --segments config/frequency_segments.csv \
+  --fps acquisition --factor 6 --encoder libx264 --threads 4
+```
+
+Existing outputs are never overwritten. For a rerun, choose a fresh output
+directory, for example by running the command above with `output/new_split`.
+The converter reads the input directory and builds display lookup tables once,
+then renders only the selected source frame ranges. It never creates or cuts an
+interpolated full-sequence intermediate.
+
+The small, versioned [segment CSV](config/frequency_segments.csv) is the explicit
+boundary definition:
+
+```csv
+label,start_frame,end_frame_exclusive,nominal_hz
+0p5_hz,0,64,0.5
+1_hz,65,100,1
+2_hz,101,119,2
+```
+
+Ranges use zero-based **frame ordinals** and an **exclusive end**. They must be
+ordered, non-overlapping, nonempty, and inside the source. Labels are restricted
+to letters, digits, underscores and hyphens. Gaps are intentional. Interpolation
+is restarted for every segment, so no blend or motion-filter context crosses a
+frequency boundary.
+
+Other useful commands:
+
+```sh
+# Inspect acquisition metadata and export original timestamps.
+build/czi-video sine_frequency_sweep_somites_PSM.czi --inspect
+build/czi-video sine_frequency_sweep_somites_PSM.czi --timestamps output/times.csv
+
+# Export just the original observations for the 1 Hz interval, losslessly.
+build/czi-video sine_frequency_sweep_somites_PSM.czi output/1_hz_original.mkv \
+  --start 65 --end 100 --factor 1 --fps acquisition --encoder ffv1
+
+# Small preview of that interval.
+build/czi-video sine_frequency_sweep_somites_PSM.czi output/1_hz_small.mp4 \
+  --start 65 --end 100 --downsample 2 --fps acquisition --factor 6
+
+# A complete independent lossless source set, only if needed later.
+build/czi-video sine_frequency_sweep_somites_PSM.czi output/source_clips \
+  --segments config/frequency_segments.csv --fps acquisition --factor 1 --encoder ffv1
+```
+
+These are alternatives; no duplicate source movies or individual image sequence
+are retained by default. The original CZI and exact range/timestamp metadata are
+the frame source for subsequent work.
+
+## Timing and interpolation
+
+The active CZI timestamp attachment provides 132 observations spanning
+0–18.969219 seconds, about **6.90592 acquired frames/second**. The reader follows
+the active attachment directory, validates the A1/CZTIMS payload and increasing
+finite times, and reads only timestamps corresponding to active T indices.
+This file reserves 100,000 timestamp slots; unused slots are not observations.
+
+With `--fps acquisition`, each clip's source playback rate is
+`(source_count - 1) / (last_timestamp - first_timestamp)`. This preserves its
+first-to-last acquisition span at constant playback spacing. It does not
+resample the slightly irregular source intervals. The largest source-sample
+timing discrepancy in these clips is **0.483 ms**, recorded in the manifest.
+Original timestamps are retained for any later quantitative analysis.
+
+Without that option, `--fps N` is an explicit playback choice (default 10), not
+a claim about acquisition rate. `--start N --limit M` selects up to M frames
+starting at N; `--limit` and `--end` cannot be combined.
+
+Linear interpolation is a pixelwise crossfade using fixed-point arithmetic.
+For N source frames and factor F, each independent video contains
+`(N - 1) × F + 1` frames. Source observation k appears at output frame `k × F`.
+There are no extrapolated or duplicated endpoint frames. Blending can produce
+ghosting and adds no new observations of motion.
+
+Optional `--mode motion` uses FFmpeg's EPZS motion interpolation with end padding
+for lookahead and trimming to the same output count. It costs substantially
+more CPU and can introduce motion-estimation artifacts; it was not used here.
+
+## Efficiency and verification
+
+The measured production run generated **687 frames across all three videos in
+9.38 seconds**, approximately 73.2 output frames/s, using libx264 ultrafast,
+CRF 18 and four encoder threads on this Apple Silicon workspace. This is one
+observed run, with filesystem pages potentially cached.
+
+- Memory-maps the uncompressed CZI; never allocates a full image stack.
+- Reads only selected pixel planes and shares channel LUTs across all clips.
+- Reuses three RGB buffers, **31.6 MiB** at 1920 × 1920. Total process/system
+  memory also includes the file mapping, page cache and FFmpeg.
+- Streams RGB directly into FFmpeg with pipe backpressure and bounded buffers.
+- Encodes sequentially to avoid oversubscribing CPU and memory.
+- Uses literal subprocess arguments, validates all ranges/destinations before
+  encoding, and publishes each completed file without replacing existing files.
+  A failed batch removes only videos created by that invocation. The completed
+  batch manifest is published last.
+
+The verification decoded/count-checked **all 687 video frames**. Every one of
+the **117 selected original observations** was compared with the former
+lossless source export at its exact expected output index. Mean absolute RGB
+differences averaged 1.92–1.93/255; all were below 1.99/255, consistent with H.264
+encoding differences. The first/last images of all clips were inspected in
+[the contact sheet](output/frequency_split/split_contact_sheet.jpg).
+
+`make test` runs **16 integration tests** with synthetic CZI fixtures and actual
+FFmpeg encoding/decoding. They cover exact range selection and interpolation,
+segment isolation, active timestamp attachments and spare capacity, malformed
+timestamps, acquisition playback rates, manifests, overlap/out-of-range input
+rejection, batch rollback, overwrite protection, channel colors, spatial
+averaging, motion endpoints, and the existing CZI validation paths.
+
+## Boundary evidence
+
+The optional audit measures coarse motion in three separate green-fluorescence
+tissue regions using normalized template correlation. It uses acquisition
+timestamps, PCA motion axes and ordered harmonic fits for 0.5/1/2 Hz followed
+by rest. Broad search windows prevent clipping large displacements. All three
+regions have minimum template correlation above 0.87.
+
+The best breakpoint fit places the changes at frames **64, 100 and 119**;
+placing the final settling boundary at 118 is nearly equivalent. Independent
+frequency searches in the retained intervals estimate approximately **0.500,
+1.000 and 2.002–2.003 Hz**. These findings agree with the stated five-cycle
+protocol and support the selected regimes, with the incomplete early recording
+and trimmed boundary observations explicitly retained as limitations.
+
+To reproduce the audit without running TAP tracking:
+
+```sh
+.venv/bin/python scripts/audit_frequency_split.py \
+  sine_frequency_sweep_somites_PSM.czi output/frequency_split
+```
+
+It uses NumPy and OpenCV from the optional tracking environment. C++ creates a
+temporary downsampled, lossless green video and timestamps; the temporary video
+is deleted automatically. Only compact audit products are kept. The ROIs and
+breakpoint-search limits are specific to this specimen, not a general automatic
+frequency classifier.
+
+Artifacts under `output/frequency_split/`:
+
+| Artifact | Purpose |
+| --- | --- |
+| `0p5_hz.mp4`, `1_hz.mp4`, `2_hz.mp4` | The three active videos |
+| `segments.json` | Exact ranges, source timestamps, playback mapping, dimensions and counts |
+| `acquisition_timestamps.csv` | All 132 original timestamps and CZI T indices |
+| `motion_audit.csv`, `frequency_audit.json` | Motion measurements, fitted frequencies and boundary alternatives |
+| `verification.json` | Actual decoded counts, rates, sizes and source-image comparisons |
+| `split_contact_sheet.jpg` | First/last source observations of each clip |
+| `cleanup.json` | Superseded generated movies removed after verification |
+
+## Dense point tracking
+
+All three runs evaluate every frame of the interpolated frequency videos.
+
+| Tracked video | Seed points | Input frames | Confidence-filtered point-frame fraction | Inference time |
+| --- | ---: | ---: | ---: | ---: |
+| [0.5 Hz](output/tracking/0p5_hz_tracked.mp4) | 9,935 | 379 | 98.97% | 996.2 s |
+| [1 Hz](output/tracking/1_hz_tracked.mp4) | 10,412 | 205 | 99.57% | 523.0 s |
+| [2 Hz](output/tracking/2_hz_tracked.mp4) | 10,401 | 103 | 99.78% | 262.5 s |
+
+These are **6,971,128 point-frame predictions** across 30,748
+per-clip seed IDs. Times include shared feature extraction, trajectory inference
+and result assembly, totaling **29.7 minutes** on this Apple M3 Pro; they exclude
+environment setup, benchmarking, input decoding, rendering and validation.
+Confidence is the model's visibility/distance score, not measured accuracy.
+
+The per-clip audits each sampled 64 points. Known-translation median errors were
+**1.54 / 1.90 / 2.15 pixels** for 0.5 / 1 / 2 Hz respectively. Reverse-tracking
+endpoint discrepancies were:
+
+| Frequency | Median | 95th percentile | Maximum |
+| --- | ---: | ---: | ---: |
+| 0.5 Hz | 6.66 px | 14.38 px | 20.33 px |
+| 1 Hz | 9.59 px | 16.88 px | 26.49 px |
+| 2 Hz | 9.55 px | 18.19 px | 31.08 px |
+
+These distances use the original 1920 × 1920 image coordinates. The reverse
+sample spans IDs whose forward predictions are confident at both endpoints;
+it does not characterize rejected points. It is a consistency diagnostic,
+not a ground-truth accuracy estimate. The largest numerical coordinate
+difference from Google's forward pass in these checks was **0.000161 model
+pixels**. The model can also move the query-frame prediction slightly away
+from its seed; that displacement is recorded in `quality.json` and is preserved
+without forcing the output back to the grid.
+
+The retained scripts `dense_track.py`, `download_checkpoint.py` and
+`validate_tracking.py` implement Google's official BootsTAPIR v2 with shared
+video features, bounded point batches, confidence masks, stable point IDs,
+resuming, rendering, and translation/reverse-consistency checks. They remain
+separate from the C++ video pipeline.
 
 ```sh
 python3 -m venv .venv
@@ -63,254 +251,119 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --no-deps \
   https://github.com/google-deepmind/tapnet/archive/ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b.zip
 .venv/bin/python scripts/download_checkpoint.py
-
-# Run once; the converter refuses to overwrite an existing output.
-make
-build/czi-video sine_frequency_sweep_somites_PSM.czi \
-  output/sine_frequency_sweep_somites_PSM_source.mkv \
-  --factor 1 --fps 10 --encoder ffv1
-
-# Inspect seed_preview.png before inference on a different specimen.
-.venv/bin/python scripts/dense_track.py prepare \
-  output/sine_frequency_sweep_somites_PSM_source.mkv output/dense_bootstapir
-
-.venv/bin/python scripts/dense_track.py track \
-  output/sine_frequency_sweep_somites_PSM_source.mkv output/dense_bootstapir \
-  --device mps --chunk 16
-
-.venv/bin/python scripts/dense_track.py render output/dense_bootstapir \
-  output/sine_frequency_sweep_somites_PSM_interpolated.mp4 \
-  output/sine_frequency_sweep_somites_PSM_tracked.mp4 --factor 6
-
-.venv/bin/python scripts/validate_tracking.py output/dense_bootstapir --device mps
-make test
 make test-tracking
 ```
 
-Use `--device cuda` for a compatible CUDA installation, or `--device cpu` for
-CPU execution; `auto` selects an available accelerator. Sandboxed execution may
-hide Metal and require running the tracking command with GPU access. Unsupported
-Metal operators may fall back to CPU, with PyTorch reporting this explicitly.
-The completed run emitted no unsupported-operator fallback warnings.
+The checkpoint SHA256 is
+`8493c7a69e02c85b9382fbb3c7b8b539b36bc08ede744b9e99feb739a0129f4b`.
+Model loading uses `weights_only=True` and strict parameter matching.
+The tested environment uses Python 3.14 and PyTorch 2.15.0 on Apple Silicon.
 
-The checkpoint is downloaded only from Google's storage URL and checked against
-SHA256 `8493c7a69e02c85b9382fbb3c7b8b539b36bc08ede744b9e99feb739a0129f4b`.
-The initial download also matched Google's `x-goog-hash` MD5 response header.
-Loading uses `weights_only=True` and strict parameter matching. The TAPNet
-revision is pinned and checked; inference does not access the network.
+The current configuration uses a **512 × 512** model input, full-precision
+inference on the Apple GPU, 32-point query batches and 8-frame CNN batches.
+Spatial video features are computed once per clip and shared by all points.
+Frame batching bounds temporary CNN memory; the entire time sequence remains
+available together for temporal trajectory refinement. No frames are skipped,
+and trajectories are not split into windows or reset during a clip.
 
-The default grid spacing is 16 original pixels (about 4.27 model pixels).
-The seed region is the largest connected green-fluorescence foreground after
-Otsu thresholding, closing, hole filling, and slight erosion. It is a sampling
-heuristic, not a cell segmentation. The saved mask/preview was visually inspected
-for this sequence. `--mask path.png` accepts a manually prepared full-resolution
-mask; `--region full` samples the entire image; `--spacing 8` approximately
-quadruples the point count. Choose a new output directory when changing inputs
-or parameters. Identical tracking runs can resume their completed NPZ batches.
+The longest clip's feature cache occupies about **5.9 GiB**. The real-video
+benchmark compared query batches of 16, 32 and 64; 32 was marginally fastest,
+with identical predicted coordinates across those batch sizes. The optimized
+feature extraction also passed a numerical comparison against Google's
+unmodified forward pass. See `output/tracking/benchmark.json` for measured
+times and differences. These changes preserve the C++ conversion pipeline;
+Python/PyTorch handles the separate pretrained neural model.
 
-### Track data and quality checks
-
-All run artifacts are under `output/dense_bootstapir/`:
-
-| File | Contents |
-| --- | --- |
-| `tracks.npz` | All raw predictions, confidence, visibility, query positions and stable IDs |
-| `run.json` | Source/model hashes, revision, software, dimensions and parameters |
-| `seed_mask.png`, `seed_preview.png` | Reviewed first-frame sampling region and grid |
-| `quality.json` | Visible counts, query error, step statistics and inference time |
-| `validation.json`, `reverse_audit.npz` | Known-motion, official-code equivalence and reverse consistency checks |
-| `overlay_0000.jpg`, `overlay_0393.jpg`, `overlay_0786.jpg` | First/middle/last overlay samples |
-| `parts/` | Completed query batches for resuming inference |
-
-`tracks` has shape `[point, source_frame, 2]` with `(x, y)` in original 1920 × 1920
-raster pixels, where pixel centers are at `(column + 0.5, row + 0.5)`. `visible`,
-`confidence`, `occlusion_logits` and `expected_dist_logits` have shape
-`[point, source_frame]`. `query_xy` is in original pixels; `query_tyx` is in
-**512 × 512 model coordinates**, ordered `(time, y, x)`. `point_id` preserves seed
-order and `source_frame_index` is the original sample index. `playback_seconds`
-uses the chosen 10 fps playback rate, not calibrated microscope time. Load with
-`numpy.load(path, allow_pickle=False)`.
-
-Following the [official PyTorch demo](https://github.com/google-deepmind/tapnet/blob/ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b/colabs/torch_tapir_demo.ipynb),
-confidence is `(1-sigmoid(occlusion)) * (1-sigmoid(expected_dist))` and must exceed
-0.5. Finite, in-bounds coordinates are additionally required. Low-confidence
-coordinates remain in the archive for inspection; always apply `visible` when
-using predictions. The model's confidence is not calibrated for this specimen.
-
-Validation performed on this run:
-
-- All ten converter integration tests and all five tracking tests passed.
-  Tracking tests cover rectangular coordinate scaling, pixel centers, exact
-  frame alignment, occlusion boundaries, invalid coordinates, equivalence of
-  query-feature extraction, actual video encoding, and overwrite protection.
-- Sampled original frames 0, 33, 66, 99 and 131 aligned with every sixth frame
-  of the existing MP4; mean absolute RGB differences were 1.79–1.97/255, including
-  H.264 compression and chroma subsampling.
-- FFprobe decoded/counted all 787 output frames and verified the dimensions
-  and playback rate. First/middle/last overlay images were visually inspected.
-- Chunked inference agrees with the official `forward()` on a pretrained-model
-  check: maximum coordinate difference **0.000031 model pixels**; logit
-  differences below 0.000086.
-- A known translation of **(+30, −18.75) original pixels** applied to the first
-  image produced median error **1.66 px**, 95th percentile **7.40 px**, and maximum
-  **8.70 px**, across 64 sampled points.
-- A reverse-time audit of 64 points visible at both endpoints produced median
-  return error **7.77 px**, 95th percentile **19.86 px**, and maximum **30.71 px**.
-  The median mutually visible trajectory disagreement was **6.25 px**. Only
-  30/64 returned within 7.5 px (two model pixels). This is evidence of residual
-  tracking uncertainty even for model-confident points, not an accuracy pass.
-
-These are 2D image correspondences, not a reconstructed 3D point cloud, segmented
-cells, or guaranteed material-point trajectories. Repetitive cellular texture,
-blur, fluorescence changes and out-of-plane motion can cause drift. The checks
-support correct pipeline wiring and quantify some errors; they do not establish
-ground-truth biological accuracy. Quantitative cell-level motion would require
-manual landmark validation, and potentially microscopy-specific model tuning.
-
-## Result for the supplied sequence
-
-`output/sine_frequency_sweep_somites_PSM_interpolated.mp4`
-
-| Property | Value |
-| --- | --- |
-| Input | 1,947,608,448 bytes; 132 time points; 2 channels; Gray16 |
-| Resolution | 1920 × 1920, retained in output |
-| Channel display | Cam1 green, Cam2 red; CZI brightness limits retained |
-| Source playback rate | 10 time points/second, chosen for visualization |
-| Interpolation | 6× linear; five synthetic frames between original frames |
-| Video | H.264, 60 fps, 787 frames, 13.116667 seconds |
-| Size | 81,627,052 bytes (77.85 MiB) |
-| Measured conversion | 10.54 seconds, about 74.6 output frames/second |
-| Encoder used | `libx264`, ultrafast, CRF 18, 4 threads |
-
-Measured on this Apple Silicon workspace with the installed FFmpeg. Includes
-parsing, LUT creation, the hardware encoder availability probe, rendering,
-interpolation, encoding, and MP4 finalization. Input pages may have been cached
-from the preview; this is a single observed run, not a cold-cache benchmark.
-FFprobe decoded and counted all 787 frames. VideoToolbox was unavailable in this
-environment, so automatic selection used the CPU fallback.
-
-## Build and run
-
-Requires a C++17 compiler, Make, libxml2 development headers and `xml2-config`,
-plus FFmpeg on `PATH`. Tests additionally require Python 3 and FFprobe.
-On macOS, install the Xcode Command Line Tools and FFmpeg. On Linux, install your
-distribution's C++ build tools, libxml2 development package, and FFmpeg.
+Reproduce each run sequentially, replacing `0p5_hz` with `1_hz` or `2_hz`:
 
 ```sh
-make
-build/czi-video sine_frequency_sweep_somites_PSM.czi --inspect
-mkdir -p output
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/movie.mp4
-make test
+.venv/bin/python scripts/dense_track.py track \
+  output/frequency_split/0p5_hz.mp4 output/tracking/0p5_hz \
+  --spacing 8 --size 512 --device mps --chunk 32 --feature-batch 8 \
+  --segment-manifest output/frequency_split/segments.json
+.venv/bin/python scripts/dense_track.py render \
+  output/tracking/0p5_hz output/frequency_split/0p5_hz.mp4 \
+  output/tracking/0p5_hz_tracked.mp4 --factor 1 --radius 1
+.venv/bin/python scripts/validate_tracking.py output/tracking/0p5_hz
 ```
 
-Existing outputs are never overwritten. Choose a new filename for a rerun.
-The repository ignores source CZI data, generated videos, and build products.
+The seed mask selects the largest green-fluorescence region using smoothing,
+Otsu thresholding, morphological closing, hole filling and slight erosion.
+An evenly spaced grid is retained inside that mask on each clip's first frame.
+It is a tissue-region heuristic, not cell segmentation. Every point keeps its
+ID throughout its clip; IDs are **independent between frequencies**. An 8-pixel
+spacing is measured at the original 1920 × 1920 image size (about 2.13 model
+pixels). More seeds increase spatial sampling, not the optical resolution or
+the number of independent biological measurements.
+
+The overlay uses direct predictions on all 379/205/103 input frames, hence
+rendering uses **`--factor 1`** despite the source videos' existing 6× intensity
+interpolation. The legend identifies acquired versus blended inputs. Points
+are shown only where model visibility/confidence exceeds 0.5 and coordinates
+are inside the image; raw predictions are retained even when hidden.
+Interpolation adds no new observations and has not been demonstrated to
+improve accuracy on this specimen.
+
+Each run directory contains:
+
+| Artifact | Contents |
+| --- | --- |
+| `run.json` | Source/checkpoint hashes, model revision, exact FPS, grid and batching settings, input provenance |
+| `tracks.npz` | Point IDs, query locations, all-frame xy trajectories, confidence/logits and visibility |
+| `seed_mask.png`, `seed_preview.png` | The exact sampling region and initial points |
+| `quality.json` | Visible counts, query anchoring, inter-frame displacement and inference time |
+| `validation.json`, `reverse_audit.npz` | Known-translation, official-forward and sampled reverse-consistency checks |
+| `overlay_*.jpg` | First, middle and final overlay previews |
+
+`tracks.npz` distinguishes playback time from acquisition time. Its
+`is_original_observation` flag is true every sixth input frame;
+`czi_frame_index` contains the source ordinal at those observations and -1
+for synthetic inputs. `source_frame_position` and `acquisition_time_seconds`
+retain the fractional position and interpolated timestamp for blends. Only
+117 of the 687 input frames are acquired observations. Consistency checks are
+reported separately on the acquired frames and are not ground-truth accuracy
+measurements.
+
+`make test-tracking` passes seven tests covering coordinate conventions,
+visibility, acquisition/interpolation provenance, exact direct-frame positions,
+query-feature sampling, reversed-frame normalization, and real FFmpeg rendering.
+Rendering checks include non-integer frame rates, overwrite protection and
+source-hash mismatch rejection.
+The complete output audit can be repeated with:
 
 ```sh
-# Fast, smaller preview: 960 × 960, first 20 time points.
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/small.mp4 \
-  --downsample 2 --limit 20
-
-# Slower motion-compensated interpolation, with spatial reduction to contain cost.
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/motion.mp4 \
-  --downsample 2 --mode motion
-
-# One channel in grayscale, with twofold temporal interpolation at 20 fps.
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/channel0.mp4 \
-  --channel 0 --fps 10 --factor 2
-
-# Explicit hardware encoding; fails if the hardware session cannot be created.
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/hardware.mp4 \
-  --encoder h264_videotoolbox
-
-# Losslessly encode the rendered 8-bit RGB frames, preserving their colors.
-build/czi-video sine_frequency_sweep_somites_PSM.czi output/rendered.mkv \
-  --encoder ffv1
+.venv/bin/python scripts/verify_tracking_outputs.py \
+  output/frequency_split output/tracking
 ```
 
-`--encoder auto` probes Apple VideoToolbox at the requested resolution/rate,
-then falls back to `libx264`. Hardware mode uses 20 Mbps; CPU mode uses CRF 18.
-`--threads` controls FFmpeg encoder/filter threading (default 4).
-`--ffmpeg PATH` selects a different FFmpeg installation.
+It verifies all source videos against their pre-tracking hashes, every saved
+trajectory's shape/finite values and point IDs, seed queries, confidence/logits,
+visibility, timestamps, overlay frame counts/rates and validation provenance.
+Its report is `output/tracking/verification.json`.
+After verification, redundant per-batch archives were compared array-for-array
+with the complete `tracks.npz` files and removed. The cleanup is recorded in
+`output/tracking/intermediate_cleanup.json`; complete tracks and overlays remain.
 
-## Interpolation and timing
+Method references: [Google TAP repository](https://github.com/google-deepmind/tapnet),
+[Google's dense BootsTAPIR example](https://github.com/google-deepmind/romo/blob/main/dense_tracks.py),
+[BootsTAP](https://bootstap.github.io/).
 
-The default performs **linear intensity blending**, not optical flow. For each
-pair A/B it emits A followed by intermediate mixtures, then eventually B. A
-single final source frame is emitted at the end. There are exactly
-`(N - 1) × factor + 1` output frames, so the first and last source samples keep
-their intended timestamps. Video duration includes one output-frame display
-interval after the final timestamp. A one-frame input produces one frame.
+## CZI support and data interpretation
 
-Weights use 16 fractional bits and rounding; the difference from ideal linear
-interpolation is at most one 8-bit level. Original rendered samples are passed
-through unchanged before video encoding. H.264 itself is lossy.
+The reader supports a single-part, uncompressed, full-resolution Gray16 CZI with
+DV directory entries, consistent X/Y, contiguous T, and the same channels at
+each time point. Other dimensions must be singletons at zero. Compression,
+tiles/mosaics, pyramids, multi-sample subblocks and multipart data are rejected.
+This is a narrow reader for the supplied file, not a replacement for libCZI.
 
-`--mode motion` uses FFmpeg `minterpolate` with EPZS block search, 16-pixel
-blocks, a search parameter of 16, and overlapped motion compensation. End padding
-provides filter lookahead; output is trimmed to the same frame count as linear
-mode. It costs substantially more CPU and can introduce motion artifacts.
-Linear blending can produce ghosting when objects move significantly.
+Display mapping clips/scales the 16-bit measurements to RGB8 using fixed CZI
+brightness/gamma/color settings. Composite channels add with saturation.
+FFV1 preserves rendered RGB, not the original 16-bit measurements. H.264 adds
+lossy YUV420 chroma subsampling; odd image dimensions are padded on the right
+and bottom. Keep the original CZI for quantitative analysis.
 
-`--fps` is a **playback choice**, not an inferred acquisition rate. The converter
-orders frames by T and assumes equal playback spacing. It does not resample the
-CZI timestamp attachment, calibrate physical time, or compensate for irregular
-acquisition intervals. At the defaults, source sample T appears every 0.1 seconds.
-
-## Efficiency and data handling
-
-- Reads the active CZI directory, ignoring stale/unreferenced subblocks.
-- Memory maps the input and directly reads native little-endian Gray16 pixels.
-  It does not allocate a complete decoded stack or copy raw planes.
-- Builds one fixed 65,536-entry color lookup table per selected channel from
-  CZI display low/high, gamma, and RGB values. Fixed scaling prevents flicker
-  from per-frame automatic contrast. Missing display settings use full-range white.
-- Uses three reusable RGB frame buffers, about **31.6 MiB** at 1920 × 1920,
-  plus about 192 KiB per channel LUT. This is not total process RSS: the file
-  mapping, operating-system page cache, and FFmpeg have additional memory costs.
-- Uses integer multiply/add/shift blending, suitable for compiler SIMD
-  vectorization, with no per-pixel division in the temporal interpolation loop.
-- Streams through a pipe with backpressure; encoding runs concurrently with
-  rendering. There is no unbounded queue or intermediate image write/read cycle.
-- Optional integer box downsampling averages 16-bit source pixels before display
-  mapping and reduces subsequent blending/encoding work quadratically. The factor
-  must divide both source dimensions.
-- Launches FFmpeg with literal argument arrays, handles partial pipe writes and
-  encoder errors, and publishes a completed output atomically without overwriting
-  an existing file. Errors remove the partial output; a forced process kill can
-  leave a `.partial.<pid>` file.
-
-The output is a visualization: CZI display mapping clips/scales the original
-16-bit data to 8-bit RGB. Channels are additively composited with saturation;
-H.264 uses YUV420 chroma subsampling, and odd dimensions get right/bottom padding.
-FFV1 preserves the rendered RGB, not the original 16-bit measurements. Keep the
-CZI for quantitative analysis; interpolated frames are synthetic.
-
-## Supported CZI subset
-
-Deliberately supports the supplied file's fast path: a single-part CZI with DV
-directory entries, uncompressed full-resolution Gray16 planes, consistent X/Y,
-contiguous time indices, and the same channels at every time point. Other
-dimensions must be singletons at zero. Display channels are associated by their
-order in the metadata. The input must remain unchanged during conversion.
-
-Compressed data, tiles/mosaics, pyramids, nonzero Z/scene/view coordinates,
-multi-sample dimensions inside one subblock, missing planes, duplicate planes,
-and multipart files are rejected explicitly. This is not a general CZI decoder.
-For additional CZI variants, integrate [ZEISS libCZI](https://github.com/ZEISS/libczi).
-The implementation targets POSIX systems (macOS/Linux), not native Windows.
-
-Format references: [ZEISS CZI format](https://www.zeiss.com/microscopy/en/products/software/zeiss-zen/czi-image-file-format.html),
-[ZISRAW specification](https://www.physics.hmc.edu/~gerbode/wppriv/wp-content/uploads/2012/06/DS_ZISRAW-FileFormat_Rel_ZEN2011.pdf).
-Motion filter reference: [FFmpeg minterpolate](https://ffmpeg.org/ffmpeg-filters.html#minterpolate).
-
-## Verification
-
-`make test` runs ten integration tests against small synthetic CZI fixtures and
-actual FFmpeg encoding/decoding. They cover exact linear midpoint/endpoints,
-expanded subblock headers, stale directory data, channel colors and selection,
-spatial averages, one-frame/limited input, odd dimensions, motion output count
-and endpoints, unsupported compression, truncation, missing channels, argument
-validation, literal filenames, failed encoders, and overwrite protection.
+Format references:
+[ZEISS libCZI structures](https://github.com/ZEISS/libczi/blob/main/Src/libCZI/CziStructs.h),
+[ZISRAW specification](https://www.physics.hmc.edu/~gerbode/wp-content/uploads/2012/06/DS_ZISRAW-FileFormat_Rel_ZEN2011.pdf).
+Motion-filter reference:
+[FFmpeg minterpolate](https://ffmpeg.org/ffmpeg-filters.html#minterpolate).

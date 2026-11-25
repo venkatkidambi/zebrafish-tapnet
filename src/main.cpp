@@ -9,11 +9,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <signal.h>
 #include <spawn.h>
 #include <stdexcept>
@@ -110,6 +113,7 @@ struct Dataset {
     std::map<int,std::map<int,size_t>> frames;
     std::map<int,Display> display;
     std::string xml;
+    std::map<int,double> timestamps;
     explicit Dataset(const std::string& path):file(path) {
         uint16_t endian=1;
         need(*reinterpret_cast<uint8_t*>(&endian)==1, "Little-endian host required");
@@ -154,6 +158,40 @@ struct Dataset {
             readDisplay();
         }
         for (auto [c,off]:first) { (void)off; if (!display.count(c)) display[c]=Display{}; }
+        readTimestamps();
+    }
+    void readTimestamps() {
+        // Follow the active attachment directory, never stale segment scans.
+        size_t dir=file.get<uint64_t>(104);
+        if (!dir) return;
+        size_t end=file.segment(dir,"ZISRAWATTDIR");
+        need(end>=dir+288,"Truncated attachment directory");
+        int count=file.get<int32_t>(dir+32);
+        need(count>=0 && size_t(count)<=(end-dir-288)/128,"Invalid attachment count");
+        for (int i=0;i<count;++i) {
+            size_t e=dir+288+size_t(i)*128;
+            need(file.tag(e,"A1"),"Unsupported attachment directory entry");
+            if (!file.tag(e+40,"CZTIMS")) continue;
+            need(timestamps.empty(),"Duplicate timestamp attachment");
+            need(file.get<int32_t>(e+20)==0,"Multipart timestamps unsupported");
+            size_t p=file.get<uint64_t>(e+12), stop=file.segment(p,"ZISRAWATTACH");
+            need(stop>=p+296,"Truncated timestamp attachment");
+            need(std::memcmp(file.at(e,128),file.at(p+48,128),128)==0,"Timestamp attachment and directory disagree");
+            uint64_t bytes=file.get<uint64_t>(p+32);
+            need(bytes>=8 && bytes<=stop-p-288,"Invalid timestamp payload size");
+            uint32_t payload=file.get<uint32_t>(p+288), slots=file.get<uint32_t>(p+292);
+            need(payload>=8 && payload<=bytes && slots<=(payload-8)/8,"Invalid timestamp array");
+            need(size_t(frames.rbegin()->first)<slots,"Missing frame timestamps");
+            double previous=-std::numeric_limits<double>::infinity();
+            for (const auto& [t,channels]:frames) {
+                (void)channels;
+                double time=file.get<double>(p+296+size_t(t)*8);
+                need(std::isfinite(time) && time>previous,"Nonfinite or non-increasing frame timestamps");
+                timestamps[t]=time;previous=time;
+            }
+            // The writer may reserve far more slots than acquired frames.
+            // Only entries corresponding to active T indices are observations.
+        }
     }
     void readDisplay() {
         using Doc=std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)>;
@@ -186,21 +224,26 @@ struct Dataset {
 };
 
 struct Options {
-    std::string input,output,encoder="auto",mode="linear",ffmpeg="ffmpeg";
+    std::string input,output,encoder="auto",mode="linear",ffmpeg="ffmpeg",segments,timestampOutput;
     double fps=10;
-    int factor=6, downsample=1, limit=0, channel=-1, threads=4;
-    bool inspect=false;
+    int factor=6, downsample=1, limit=0, channel=-1, threads=4, start=0, end=-1;
+    bool inspect=false, acquisitionFps=false;
 };
 static void help() {
     std::cout<<"Usage: czi-video INPUT.czi OUTPUT.mp4 [options]\n"
       "       czi-video INPUT.czi --inspect\n"
-      "  --fps N            Source playback rate (default 10, not acquisition rate)\n"
+      "       czi-video INPUT.czi OUTPUT_DIR --segments segments.csv [options]\n"
+      "  --fps N|acquisition  Playback rate, or rate matching selected CZI time span\n"
       "  --factor N         Temporal upsampling factor, 1..256 (default 6)\n"
       "  --mode linear|motion  Fast native blend or FFmpeg motion compensation\n"
       "  --encoder auto|h264_videotoolbox|libx264|ffv1\n"
       "  --downsample N     Integer spatial box reduction (default 1)\n"
       "  --channel N        One channel in grayscale (default: color composite)\n"
       "  --limit N          Process only first N source frames\n"
+      "  --start N          First source frame ordinal, zero-based (default 0)\n"
+      "  --end N            Exclusive source frame ordinal (default: end of file)\n"
+      "  --segments PATH    CSV: label,start_frame,end_frame_exclusive,nominal_hz\n"
+      "  --timestamps PATH  Export original CZI timestamps as CSV (no video needed)\n"
       "  --threads N        FFmpeg worker threads (default 4)\n"
       "  --ffmpeg PATH      FFmpeg executable\n"
       "Existing output files are never overwritten. FFV1 requires .mkv.\n";
@@ -216,7 +259,12 @@ static Options options(int argc,char** argv) {
             if (a=="--encoder") o.encoder=v;
             else if (a=="--mode") o.mode=v;
             else if (a=="--ffmpeg") o.ffmpeg=v;
-            else if (a=="--fps") {o.fps=std::stod(v,&consumed);need(consumed==v.size(),"Invalid fps");}
+            else if (a=="--segments") o.segments=v;
+            else if (a=="--timestamps") o.timestampOutput=v;
+            else if (a=="--fps") {
+                o.acquisitionFps=v=="acquisition";
+                if (!o.acquisitionFps) {o.fps=std::stod(v,&consumed);need(consumed==v.size(),"Invalid fps");}
+            }
             else {
                 int n=std::stoi(v,&consumed);need(consumed==v.size(),"Invalid integer for "+a);
                 if (a=="--factor") o.factor=n;
@@ -224,13 +272,18 @@ static Options options(int argc,char** argv) {
                 else if (a=="--limit") o.limit=n;
                 else if (a=="--channel") {need(n>=0,"Channel must be nonnegative");o.channel=n;}
                 else if (a=="--threads") o.threads=n;
+                else if (a=="--start") o.start=n;
+                else if (a=="--end") {need(n>=0,"End must be nonnegative");o.end=n;}
                 else fail("Unknown option: "+a);
             }
         } else if (o.input.empty()) o.input=a;
         else if (o.output.empty()) o.output=a;
         else fail("Unexpected argument: "+a);
     }
-    need(!o.input.empty() && (o.inspect || !o.output.empty()),"Input/output required; see --help");
+    need(!o.input.empty() && (o.inspect || !o.output.empty() || !o.timestampOutput.empty()),"Input/output required; see --help");
+    need(o.start>=0 && (o.end<0 || o.end>o.start),"Invalid source frame range");
+    need(o.end<0 || !o.limit,"Use either --end or --limit");
+    need(o.segments.empty() || (!o.start && o.end<0 && !o.limit && !o.output.empty() && !o.inspect),"--segments requires an output directory and cannot combine with --start/--end/--limit/--inspect");
     need(std::isfinite(o.fps) && o.fps>0 && o.fps<=1000,"fps must be in (0,1000]");
     need(o.factor>=1 && o.factor<=256 && o.downsample>=1 && o.downsample<=256 && o.limit>=0 && o.threads>=1 && o.threads<=256,"Invalid numeric option");
     need(o.mode=="linear" || o.mode=="motion","Unknown interpolation mode");
@@ -361,6 +414,93 @@ static void blend(const std::vector<uint8_t>& a,const std::vector<uint8_t>& b,st
     uint32_t wb=uint32_t((uint64_t(k)*65536+factor/2)/factor),wa=65536-wb;
     for (size_t i=0;i<a.size();++i) out[i]=uint8_t((uint32_t(a[i])*wa+uint32_t(b[i])*wb+32768)>>16);
 }
+
+struct Clip { std::string label; size_t begin=0,end=0; double hz=0; };
+static std::string jsonString(const std::string& s) {
+    std::ostringstream out;out<<'"';
+    for (unsigned char c:s) {
+        if (c=='"' || c=='\\') out<<'\\'<<char(c);
+        else if (c<32) out<<"\\u"<<std::hex<<std::setw(4)<<std::setfill('0')<<unsigned(c)<<std::dec;
+        else out<<char(c);
+    }
+    out<<'"';return out.str();
+}
+static void publishText(const fs::path& path,const std::string& text) {
+    std::string temp=path.string()+".partial."+std::to_string(getpid());
+    int fd=open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0666);
+    need(fd>=0,"Cannot create metadata temporary file: "+temp);
+    try {
+        size_t done=0;
+        while (done<text.size()) {
+            ssize_t n=::write(fd,text.data()+done,text.size()-done);
+            if (n<0 && errno==EINTR) continue;
+            need(n>0,"Metadata write failed");done+=size_t(n);
+        }
+        int closed=close(fd);fd=-1;need(closed==0,"Metadata close failed");
+        need(link(temp.c_str(),path.c_str())==0,"Cannot publish metadata (output may already exist): "+path.string());
+        unlink(temp.c_str());
+    } catch (...) {if (fd>=0) close(fd);unlink(temp.c_str());throw;}
+}
+static size_t frameNumber(const std::string& s) {
+    need(!s.empty() && s.find_first_not_of("0123456789")==std::string::npos,"Expected nonnegative frame ordinal");
+    size_t used=0;auto n=std::stoull(s,&used);need(used==s.size() && n<=std::numeric_limits<size_t>::max(),"Invalid frame ordinal");return size_t(n);
+}
+static std::vector<Clip> readClips(const std::string& path,size_t frameCount) {
+    std::ifstream input(path);need(bool(input),"Cannot read segment file: "+path);
+    std::string line;need(bool(std::getline(input,line)),"Empty segment file");
+    if (!line.empty() && line.back()=='\r') line.pop_back();
+    need(line=="label,start_frame,end_frame_exclusive,nominal_hz","Invalid segment CSV header");
+    std::vector<Clip> clips;std::set<std::string> labels;
+    while (std::getline(input,line)) {
+        if (!line.empty() && line.back()=='\r') line.pop_back();
+        if (line.empty()) continue;
+        std::istringstream row(line);std::vector<std::string> fields;std::string field;
+        while (std::getline(row,field,',')) fields.push_back(field);
+        need(fields.size()==4 && line.back()!=',',"Expected four segment fields");
+        need(!fields[0].empty() && fields[0].find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==std::string::npos,"Segment label must contain only letters, digits, _ or -");
+        need(labels.insert(fields[0]).second,"Duplicate segment label");
+        Clip clip{fields[0],frameNumber(fields[1]),frameNumber(fields[2]),0};
+        size_t used=0;clip.hz=std::stod(fields[3],&used);
+        need(used==fields[3].size() && std::isfinite(clip.hz) && clip.hz>0,"Invalid nominal frequency");
+        need(clip.begin<clip.end && clip.end<=frameCount,"Segment frame range outside source");
+        need(clips.empty() || clip.begin>=clips.back().end,"Segments must be ordered and non-overlapping");
+        clips.push_back(clip);
+    }
+    need(!clips.empty(),"No segments specified");return clips;
+}
+static double sourceTime(const Dataset& d,size_t ordinal) {
+    // T indices were validated as contiguous; avoid walking the map per sample.
+    return d.timestamps.at(d.frames.begin()->first+int(ordinal));
+}
+static double playbackRate(const Dataset& d,const Options& o,const Clip& clip) {
+    if (!o.acquisitionFps) return o.fps;
+    need(d.timestamps.size()==d.frames.size(),"Acquisition playback requires CZI timestamps");
+    need(clip.end-clip.begin>=2,"Acquisition playback requires two selected source frames");
+    double rate=double(clip.end-clip.begin-1)/(sourceTime(d,clip.end-1)-sourceTime(d,clip.begin));
+    need(std::isfinite(rate) && rate>0 && rate<=1000,"Invalid acquisition rate");return rate;
+}
+static std::string timestampsCsv(const Dataset& d) {
+    need(d.timestamps.size()==d.frames.size(),"CZI has no frame timestamps");
+    std::ostringstream out;out<<std::setprecision(17)<<"frame,czi_t,acquisition_seconds\n";size_t i=0;
+    for (const auto& [t,channels]:d.frames) {(void)channels;out<<i++<<','<<t<<','<<d.timestamps.at(t)<<'\n';}
+    return out.str();
+}
+static void encodeClip(const Dataset& d,const Options& o,const Clip& clip,const std::string& codec,
+                       const std::map<int,Lut>& tables,std::vector<uint8_t>& previous,
+                       std::vector<uint8_t>& next,std::vector<uint8_t>& mixed) {
+    size_t n=clip.end-clip.begin,count=(n-1)*o.factor+1;
+    need(o.mode!="motion" || n>=2,"Motion mode requires at least two source frames");
+    std::cerr<<"Output: "<<o.output<<"; source ["<<clip.begin<<','<<clip.end<<"), "<<count<<" frames at "<<o.fps*o.factor<<" fps; "<<o.mode<<", "<<codec<<"\n";
+    EncoderPipe sink(o,d.width/o.downsample,d.height/o.downsample,count,codec);
+    auto it=d.frames.find(d.frames.begin()->first+int(clip.begin));
+    render(d,it->second,tables,o.downsample,previous);sink.write(previous);++it;
+    for (size_t i=1;i<n;++i,++it) {
+        render(d,it->second,tables,o.downsample,next);
+        if (o.mode=="linear") for (int k=1;k<o.factor;++k) {blend(previous,next,mixed,k,o.factor);sink.write(mixed);}
+        sink.write(next);previous.swap(next);
+    }
+    sink.finish();
+}
 int main(int argc,char** argv) {
     try {
         signal(SIGPIPE,SIG_IGN);
@@ -370,27 +510,83 @@ int main(int argc,char** argv) {
             (void)off;auto s=d.display.at(c);
             std::cerr<<"  Channel "<<c<<": display ["<<s.low<<", "<<s.high<<"], gamma "<<s.gamma<<", RGB "<<s.color[0]<<","<<s.color[1]<<","<<s.color[2]<<"\n";
         }
-        if (o.inspect) return 0;
-        need(!fs::exists(o.output),"Output already exists: "+o.output);
+        if (!d.timestamps.empty()) {
+            double span=d.timestamps.rbegin()->second-d.timestamps.begin()->second;
+            std::cerr<<"Acquisition: "<<d.timestamps.begin()->second<<".."<<d.timestamps.rbegin()->second<<" s";
+            if (d.frames.size()>1) std::cerr<<"; mean rate "<<(d.frames.size()-1)/span<<" Hz";
+            std::cerr<<'\n';
+        }
+        if (!o.timestampOutput.empty()) publishText(o.timestampOutput,timestampsCsv(d));
+        if (o.inspect || o.output.empty()) return 0;
         need(d.width%o.downsample==0 && d.height%o.downsample==0,"Downsample factor must divide both dimensions");
         int w=d.width/o.downsample,h=d.height/o.downsample;
         need(w>=1 && h>=1 && (o.mode!="motion" || (w>=32 && h>=32)),"Output too small for selected mode");
-        size_t n=o.limit ? std::min(size_t(o.limit),d.frames.size()) : d.frames.size();
-        need(o.mode!="motion" || n>=2,"Motion mode requires at least two source frames");
-        size_t count=(n-1)*o.factor+1;
-        auto tables=luts(d,o.channel);std::string codec=encoder(o,w,h);
-        std::cerr<<"Output: "<<w<<"x"<<h<<", "<<count<<" frames at "<<o.fps*o.factor<<" fps; "<<o.mode<<", "<<codec<<"\n";
-        EncoderPipe sink(o,w,h,count,codec);
-        std::vector<uint8_t> previous(size_t(w)*h*3),next(previous.size()),mixed(previous.size());
-        auto it=d.frames.begin();render(d,it->second,tables,o.downsample,previous);sink.write(previous);++it;
-        for (size_t i=1;i<n;++i,++it) {
-            render(d,it->second,tables,o.downsample,next);
-            if (o.mode=="linear") for (int k=1;k<o.factor;++k) {blend(previous,next,mixed,k,o.factor);sink.write(mixed);}
-            sink.write(next);previous.swap(next);
-            if (i%16==0 || i+1==n) std::cerr<<"Source frames: "<<i+1<<"/"<<n<<"\n";
+        std::vector<Clip> clips;
+        if (!o.segments.empty()) clips=readClips(o.segments,d.frames.size());
+        else {
+            need(size_t(o.start)<d.frames.size(),"Start frame outside source");
+            size_t end=o.end>=0 ? size_t(o.end) : (o.limit ? size_t(o.start)+std::min(size_t(o.limit),d.frames.size()-o.start) : d.frames.size());
+            need(end<=d.frames.size(),"End frame outside source");
+            clips.push_back({"",size_t(o.start),end,0});
         }
-        sink.finish();double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        std::cerr<<"Done: "<<o.output<<"; "<<seconds<<" s elapsed, "<<count/seconds<<" output frames/s\n";
+        // Validate every destination/range before launching an encoder.
+        std::vector<Options> jobs;
+        for (const auto& clip:clips) {
+            Options job=o;job.fps=playbackRate(d,o,clip);
+            if (!o.segments.empty()) job.output=(fs::path(o.output)/(clip.label+(o.encoder=="ffv1" ? ".mkv" : ".mp4"))).string();
+            need(!fs::exists(job.output),"Output already exists: "+job.output);
+            need(o.mode!="motion" || clip.end-clip.begin>=2,"Motion mode requires at least two source frames");
+            jobs.push_back(job);
+        }
+        fs::path manifest=fs::path(o.output)/"segments.json";
+        if (!o.segments.empty()) {
+            need(!fs::exists(manifest),"Segment manifest already exists");
+            fs::create_directories(o.output);
+        }
+        auto tables=luts(d,o.channel);std::string codec=encoder(jobs.front(),w,h);
+        std::vector<uint8_t> previous(size_t(w)*h*3),next(previous.size()),mixed(previous.size());
+        size_t total=0;std::vector<std::string> published;
+        try {
+            std::ostringstream report;report<<std::setprecision(17)
+                <<"{\n  \"source\": "<<jsonString(fs::absolute(o.input).string())
+                <<",\n  \"source_bytes\": "<<d.file.size<<",\n  \"source_frames\": "<<d.frames.size()
+                <<",\n  \"width\": "<<w<<",\n  \"height\": "<<h
+                <<",\n  \"interpolation\": "<<jsonString(o.mode)<<",\n  \"factor\": "<<o.factor
+                <<",\n  \"timing\": "<<jsonString(o.acquisitionFps ? "Constant playback spacing matched to each selected acquisition time span; no physical-time resampling" : "User-selected playback rate")
+                <<",\n  \"segments\": [\n";
+            for (size_t j=0;j<clips.size();++j) {
+                const auto& clip=clips[j];const auto& job=jobs[j];
+                encodeClip(d,job,clip,codec,tables,previous,next,mixed);
+                published.push_back(job.output);
+                size_t n=clip.end-clip.begin,count=(n-1)*o.factor+1;total+=count;
+                if (j) report<<",\n";
+                report<<"    {\"label\": "<<jsonString(clip.label)<<", \"nominal_hz\": "<<clip.hz
+                    <<", \"video\": "<<jsonString(fs::path(job.output).filename().string())
+                    <<", \"start_frame\": "<<clip.begin<<", \"end_frame_exclusive\": "<<clip.end
+                    <<", \"source_frames\": "<<n<<", \"video_frames\": "<<count
+                    <<", \"source_playback_fps\": "<<job.fps<<", \"video_fps\": "<<job.fps*o.factor;
+                if (!d.timestamps.empty()) {
+                    double first=sourceTime(d,clip.begin),last=sourceTime(d,clip.end-1),maxError=0;
+                    report<<", \"first_acquisition_seconds\": "<<first<<", \"last_acquisition_seconds\": "<<last;
+                    report<<", \"source_timestamps_seconds\": [";
+                    for (size_t i=clip.begin;i<clip.end;++i) {
+                        if (i!=clip.begin) report<<',';
+                        double t=sourceTime(d,i);report<<t;
+                        maxError=std::max(maxError,std::abs((t-first)-double(i-clip.begin)/job.fps));
+                    }
+                    report<<"], \"max_acquisition_vs_playback_error_seconds\": "<<maxError;
+                }
+                report<<'}';
+            }
+            report<<"\n  ]\n}\n";
+            if (!o.segments.empty()) publishText(manifest,report.str());
+        } catch (...) {
+            // Only remove completed videos created by THIS failed invocation.
+            for (const auto& path:published) unlink(path.c_str());
+            throw;
+        }
+        double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        std::cerr<<"Done: "<<clips.size()<<" video(s); "<<seconds<<" s elapsed, "<<total/seconds<<" output frames/s\n";
         return 0;
     } catch (const std::exception& e) { std::cerr<<"Error: "<<e.what()<<"\n";return 1; }
 }

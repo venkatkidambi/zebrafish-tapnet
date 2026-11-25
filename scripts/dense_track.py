@@ -1,7 +1,8 @@
 """Dense, persistent 2D tracks using Google's official PyTorch BootsTAPIR.
 
-Inference consumes original frames. Rendering may interpolate their coordinates
-onto an explicitly matched, temporally interpolated video; it never re-seeds IDs.
+Inference evaluates EVERY frame of the supplied video, including any synthetic
+frames already present. Rendering never re-seeds IDs. Factor 1 draws direct
+predictions; larger rendering factors interpolate predictions for display only.
 """
 from __future__ import annotations
 
@@ -49,7 +50,92 @@ def probe(path):
     ]))["streams"][0]
     a, b = map(int, data["r_frame_rate"].split("/"))
     return dict(width=data["width"], height=data["height"],
-                frames=int(data["nb_read_frames"]), fps=a / b)
+                frames=int(data["nb_read_frames"]), fps=a / b,
+                fps_fraction=data["r_frame_rate"])
+
+
+def normalize_frames(frames, device):
+    import torch
+    # uint8 -> float32 allocates independent storage, permitting in-place scaling.
+    # NumPy may regard a singleton reversed axis as C-contiguous while retaining
+    # its negative stride. ascontiguousarray alone does not fix that case.
+    frames = frames.copy(order="C") if any(s < 0 for s in frames.strides) else np.ascontiguousarray(frames)
+    return torch.from_numpy(frames).to(device=device, dtype=torch.float32)[None].div_(127.5).sub_(1)
+
+
+def feature_grids_batched(model, frames, device, batch_size=8, progress=None):
+    """Exact per-frame CNN extraction with bounded intermediate activation memory.
+
+    Cache each unique spatial resolution once. All frames remain together for
+    the subsequent temporal trajectory refinement; no temporal windows or resets.
+    Caller must use torch.inference_mode() and model.eval().
+    """
+    import torch
+    from tapnet.torch import tapir_model
+    if not len(frames) or batch_size < 1:
+        raise ValueError("Feature extraction requires frames and a positive batch size")
+    cache = {}
+    resolutions = None
+    for begin in range(0, len(frames), batch_size):
+        end = min(begin + batch_size, len(frames))
+        video = normalize_frames(frames[begin:end], device)
+        local = model.get_feature_grids(video, is_training=False)
+        if resolutions is None:
+            resolutions = tuple(local.resolutions)
+            for key, low, high in zip(resolutions, local.lowres, local.hires):
+                if key not in cache:
+                    cache[key] = tuple(torch.empty((1, len(frames), *f.shape[2:]),
+                                                   dtype=f.dtype, device=f.device) for f in (low, high))
+        elif tuple(local.resolutions) != resolutions:
+            raise RuntimeError("Feature resolutions changed between frame batches")
+        copied = set()
+        for key, low, high in zip(resolutions, local.lowres, local.hires):
+            if key not in copied:
+                cache[key][0][:, begin:end].copy_(low)
+                cache[key][1][:, begin:end].copy_(high)
+                copied.add(key)
+        del local, video, low, high
+        if progress:
+            progress(end, len(frames))
+    return tapir_model.FeatureGrids(tuple(cache[k][0] for k in resolutions),
+                                    tuple(cache[k][1] for k in resolutions), resolutions)
+
+
+def input_provenance(source, info, manifest_path=None):
+    """Distinguish acquired observations from pre-existing synthetic inputs."""
+    index = np.arange(info["frames"], dtype=np.int32)
+    arrays = dict(input_frame_index=index)
+    metadata = dict(inference="Every input video frame; no temporal subsampling")
+    if manifest_path is None:
+        metadata["input_frame_origin"] = "Unspecified by caller"
+        return metadata, arrays
+    manifest = json.loads(manifest_path.read_text())
+    candidates = [s for s in manifest["segments"]
+                  if (manifest_path.parent / s["video"]).resolve() == source.resolve()]
+    if len(candidates) != 1:
+        raise ValueError("Source video must match exactly one split-manifest segment")
+    segment = candidates[0]
+    factor = manifest["factor"]
+    times = np.asarray(segment["source_timestamps_seconds"], np.float64)
+    if (not isinstance(factor, int) or factor < 1
+        or info["frames"] != segment["video_frames"]
+        or info["frames"] != (len(times)-1)*factor+1
+        or (info["height"], info["width"]) != (manifest["height"], manifest["width"])
+        or not np.isclose(info["fps"], segment["video_fps"], atol=1e-5, rtol=0)
+        or not np.isfinite(times).all() or not (np.diff(times) > 0).all()):
+        raise ValueError("Input video or timestamps disagree with split manifest")
+    is_original = index % factor == 0
+    arrays.update(is_original_observation=is_original,
+                  czi_frame_index=np.where(is_original, segment["start_frame"]+index//factor, -1),
+                  source_frame_position=segment["start_frame"]+index.astype(np.float64)/factor,
+                  acquisition_time_seconds=np.interp(index/factor, np.arange(len(times)), times))
+    metadata.update(input_frame_origin="Acquired frames plus linear intensity blends",
+                    input_interpolation_factor=factor, original_observations=int(is_original.sum()),
+                    synthetic_input_frames=int((~is_original).sum()), nominal_hz=segment["nominal_hz"],
+                    segment_label=segment["label"], split_manifest=str(manifest_path.resolve()),
+                    split_manifest_sha256=sha256(manifest_path),
+                    synthetic_time="Linearly interpolated acquisition times; not new measurements")
+    return metadata, arrays
 
 
 def read_video(path, size):
@@ -157,10 +243,10 @@ def write_image(path, image):
         raise OSError(f"Could not write {path}")
 
 
-def save_seed_preview(output, mask, first, xy):
+def save_seed_preview(output, mask, first, xy, radius=3):
     write_image(output / "seed_mask.png", mask.astype(np.uint8) * 255)
     preview = draw_points(first.copy(), xy, np.ones(len(xy), bool),
-                          colors_for(xy, first.shape[1], first.shape[0]), 3)
+                          colors_for(xy, first.shape[1], first.shape[0]), radius)
     write_image(output / "seed_preview.png", preview)
 
 
@@ -179,8 +265,8 @@ def prepare(args, save=True):
     xy = seed_grid(mask, args.spacing)
     args.output.mkdir(parents=True, exist_ok=True)
     if save:
-        save_seed_preview(args.output, mask, first, xy)
-    print(f"Prepared {len(frames)} original frames; {len(xy)} points; "
+        save_seed_preview(args.output, mask, first, xy, max(1, min(3, args.spacing//5)))
+    print(f"Prepared {len(frames)} input video frames; {len(xy)} points; "
           f"foreground {mask.mean():.1%}; model input {args.size}x{args.size}", flush=True)
     return info, frames, first, xy, mask
 
@@ -200,16 +286,18 @@ def track(args):
         raise RuntimeError("MPS unavailable in this execution context")
     info, frames, first, xy, mask = prepare(args, save=False)
     queries = to_queries(xy, first.shape[:2], args.size)
+    provenance, frame_arrays = input_provenance(args.source, info, args.segment_manifest)
     direct_url = json.loads(importlib.metadata.distribution("tapnet").read_text("direct_url.json") or "{}")
     if TAPNET_REVISION not in direct_url.get("url", ""):
         raise RuntimeError("Install the pinned official TAPNet revision documented in README.md")
-    config = dict(schema=1, model="BootsTAPIR", tapnet_revision=TAPNET_REVISION,
+    config = dict(schema=2, model="BootsTAPIR", tapnet_revision=TAPNET_REVISION,
                   source=str(args.source.resolve()), source_sha256=sha256(args.source),
                   checkpoint_sha256=sha256(args.checkpoint), checkpoint_url=CHECKPOINT_URL,
                   video=info, input_size=args.size, spacing=args.spacing,
                   query_sha256=hashlib.sha256(queries.tobytes()).hexdigest(),
                   points=len(xy), device=device, torch=torch.__version__,
                   query_chunk=args.chunk, confidence_threshold=args.threshold,
+                  feature_frame_batch=args.feature_batch, input_provenance=provenance,
                   coordinates="xy raster pixels; pixel centers at column+0.5,row+0.5",
                   time="source frame index; fps is playback, not acquisition time")
     config_path = args.output / "run.json"
@@ -218,31 +306,44 @@ def track(args):
     if config["checkpoint_sha256"] != CHECKPOINT_SHA256:
         raise ValueError("Checkpoint checksum does not match the official BootsTAPIR v2 weights")
     atomic_json(config_path, config)
-    save_seed_preview(args.output, mask, first, xy)
+    save_seed_preview(args.output, mask, first, xy, max(1, min(3, args.spacing//5)))
     parts_dir = args.output / "parts"
     parts_dir.mkdir(exist_ok=True)
+    if (args.output / "tracks.npz").exists() and (args.output / "quality.json").exists():
+        print(f"Completed matching run already exists: {args.output}", flush=True)
+        return
     model = tapir_model.TAPIR(pyramid_level=1, feature_extractor_chunk_size=4)
     model.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True), strict=True)
     model = model.eval().to(device)
-    video = torch.from_numpy(frames).to(device=device, dtype=torch.float32)[None] / 127.5 - 1
     query_tensor = torch.from_numpy(queries)[None].to(device)
+    frame_count = len(frames)
     start = time.monotonic()
     print(f"Extracting shared video features on {device}...", flush=True)
     with torch.inference_mode():
-        features = model.get_feature_grids(video, is_training=False)
+        def feature_progress(done, total):
+            if done % 64 == 0 or done == total:
+                print(f"Features: {done}/{total} frames", flush=True)
+        features = feature_grids_batched(model, frames, device, args.feature_batch, feature_progress)
         # All queries are at frame zero. Only this frame is needed for sampling
         # query descriptors (equivalent to 3D sampling at integer time zero).
         first_features = tapir_model.FeatureGrids(
             tuple(f[:, :1] for f in features.lowres),
             tuple(f[:, :1] for f in features.hires), features.resolutions)
-        query_features = model.get_query_features(video[:, :1], False, query_tensor, first_features)
+        first_video = normalize_frames(frames[:1], device)
+        query_features = model.get_query_features(first_video, False, query_tensor, first_features)
+        del first_video, first_features, frames
+        if device == "mps":
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+            print(f"Feature cache allocated: {torch.mps.current_allocated_memory()/2**30:.2f} GiB; "
+                  f"Metal recommended working set: {torch.mps.recommended_max_memory()/2**30:.2f} GiB", flush=True)
         print(f"Features ready in {time.monotonic() - start:.1f}s", flush=True)
         for begin in range(0, len(xy), args.chunk):
             end = min(begin + args.chunk, len(xy))
             part = parts_dir / f"{begin:06d}_{end:06d}.npz"
             if part.exists():
                 with np.load(part, allow_pickle=False) as saved:
-                    if saved["tracks"].shape != (end - begin, len(frames), 2):
+                    if saved["tracks"].shape != (end - begin, frame_count, 2):
                         raise ValueError(f"Invalid resume chunk {part}")
                 continue
             qf = tapir_model.QueryFeatures(
@@ -266,7 +367,8 @@ def track(args):
             atomic_npz(part, **arrays)
             del estimates, values, conf, qf
             elapsed = time.monotonic() - start
-            print(f"Tracked {end}/{len(xy)} points across {len(frames)} frames; {elapsed:.1f}s elapsed", flush=True)
+            if end % (args.chunk * 8) == 0 or end == len(xy):
+                print(f"Tracked {end}/{len(xy)} points across {frame_count} frames; {elapsed:.1f}s elapsed", flush=True)
         combined = {k: [] for k in ("tracks", "confidence", "occlusion_logits", "expected_dist_logits")}
         for begin in range(0, len(xy), args.chunk):
             end = min(begin + args.chunk, len(xy))
@@ -276,12 +378,13 @@ def track(args):
         combined = {k: np.concatenate(v) for k, v in combined.items()}
         visible = reliable(combined["tracks"], combined["confidence"], info["width"], info["height"], args.threshold)
         atomic_npz(args.output / "tracks.npz", **combined, visible=visible, query_xy=xy,
-                   query_tyx=queries, source_frame_index=np.arange(len(frames)),
-                   point_id=np.arange(len(xy)), playback_seconds=np.arange(len(frames)) / info["fps"])
+                   query_tyx=queries, **frame_arrays,
+                   point_id=np.arange(len(xy)), playback_seconds=np.arange(frame_count) / info["fps"])
     summary = tracking_summary(combined["tracks"], visible, xy)
     summary["inference_wall_seconds"] = time.monotonic() - start
+    summary["input_provenance"] = provenance
     atomic_json(args.output / "quality.json", summary)
-    print(json.dumps(summary, indent=2), flush=True)
+    print(json.dumps({k:v for k,v in summary.items() if k != "visible_per_frame"}, indent=2), flush=True)
 
 
 def tracking_summary(tracks, visible, queries):
@@ -311,6 +414,8 @@ def render(args):
         raise ValueError("Overlay geometry, frame count or fps does not match the source/factor")
     if args.output.exists() or args.output.with_suffix(".json").exists():
         raise FileExistsError(args.output)
+    if args.factor == 1 and "source_sha256" in config and sha256(args.video) != config["source_sha256"]:
+        raise ValueError("Direct overlay must use exactly the video used for inference")
     with np.load(args.run / "tracks.npz", allow_pickle=False) as data:
         tracks, visible, queries = data["tracks"], data["visible"], data["query_xy"]
     if tracks.shape != (config["points"], source_info["frames"], 2) or visible.shape != tracks.shape[:2]:
@@ -322,7 +427,7 @@ def render(args):
     cap = cv2.VideoCapture(str(args.video))
     encoder = subprocess.Popen([
         "ffmpeg", "-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "bgr24",
-        "-s", f"{w}x{h}", "-r", str(overlay_info["fps"]), "-i", "pipe:0", "-an",
+        "-s", f"{w}x{h}", "-r", overlay_info["fps_fraction"], "-i", "pipe:0", "-an",
         "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-threads", "4",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(temporary),
     ], stdin=subprocess.PIPE)
@@ -339,9 +444,14 @@ def render(args):
             shade = frame[legend_top:, :min(w, 1340)].copy()
             frame[legend_top:, :shade.shape[1]] = (shade * .25).astype(np.uint8)
             draw_points(frame, xy, good, colors, args.radius)
-            label = f"BootsTAPIR | {int(good.sum())}/{len(queries)} confident points | source {index / args.factor:.2f}"
+            frequency = config.get("input_provenance", {}).get("nominal_hz")
+            prefix = "BootsTAPIR" + (f" | {frequency:g} Hz" if frequency is not None else "")
+            label = f"{prefix} | {int(good.sum())}/{len(queries)} confident points | input {index / args.factor:.2f}"
             cv2.putText(frame, label, (18, legend_top + 34), cv2.FONT_HERSHEY_SIMPLEX, .8, (255, 255, 255), 2, cv2.LINE_AA)
-            text = "Original-frame prediction" if index % args.factor == 0 else "Interpolated display positions"
+            text = "Direct model prediction" if index % args.factor == 0 else "Interpolated display positions"
+            input_factor = config.get("input_provenance", {}).get("input_interpolation_factor", 1)
+            if args.factor == 1 and input_factor > 1:
+                text += " | " + ("acquired input" if index % input_factor == 0 else "blended input")
             cv2.putText(frame, text + " | 2D image tracks", (18, legend_top + 70), cv2.FONT_HERSHEY_SIMPLEX, .7, (220, 220, 220), 1, cv2.LINE_AA)
             if index in samples:
                 write_image(args.run / f"overlay_{index:04d}.jpg", frame)
@@ -368,7 +478,8 @@ def render(args):
     atomic_json(args.output.with_suffix(".json"), dict(
         video=verified, input_video=str(args.video.resolve()),
         input_sha256=sha256(args.video), tracks_sha256=sha256(args.run / "tracks.npz"),
-        factor=args.factor, synthetic_positions="Linear interpolation; both endpoints must be reliable"))
+        factor=args.factor, position_source=("Direct model prediction at every input frame" if args.factor == 1
+                                             else "Linear interpolation; both endpoints must be reliable")))
     print(f"Verified overlay: {args.output} ({expected} frames)", flush=True)
 
 
@@ -389,6 +500,8 @@ def parser():
             p.add_argument("--chunk", type=int, default=16)
             p.add_argument("--threads", type=int, default=4)
             p.add_argument("--threshold", type=float, default=.5)
+            p.add_argument("--feature-batch", type=int, default=8, help="Frame batch for per-frame CNN extraction")
+            p.add_argument("--segment-manifest", type=Path, help="Split provenance: observed vs synthetic input frames")
     p = sub.add_parser("render")
     p.add_argument("run", type=Path)
     p.add_argument("video", type=Path)
@@ -400,7 +513,7 @@ def parser():
 
 def main():
     args = parser().parse_args()
-    for option in ("spacing", "chunk", "threads", "factor", "radius"):
+    for option in ("spacing", "chunk", "threads", "factor", "radius", "feature_batch"):
         if hasattr(args, option) and getattr(args, option) <= 0:
             raise ValueError(f"--{option} must be positive")
     if hasattr(args, "threshold") and not 0 <= args.threshold <= 1:

@@ -27,7 +27,7 @@ def entry(pos, t, c, w, h, compression=0, expanded=False):
     )
 
 
-def fixture(path, frames, w=4, h=4, compression=0, expanded=False, stale=False):
+def fixture(path, frames, w=4, h=4, compression=0, expanded=False, stale=False, timestamps=None, timestamp_slots=None):
     # Each frame is a list of channels, each channel a constant or pixel array.
     channels = len(frames[0])
     xml = "<ImageDocument><Metadata><DisplaySetting><Channels>"
@@ -58,6 +58,18 @@ def fixture(path, frames, w=4, h=4, compression=0, expanded=False, stale=False):
     data += segment("ZISRAWDIRECTORY", struct.pack("<I", len(entries)) + bytes(124) + b"".join(entries))
     struct.pack_into("<ii", data, 32, 1, 0)
     struct.pack_into("<QQ", data, 84, directory_pos, metadata_pos)
+    if timestamps is not None:
+        # CZTIMS may reserve unused slots beyond the active time points.
+        slots = timestamp_slots if timestamp_slots is not None else len(timestamps)
+        values = list(timestamps) + [0.] * max(0, slots - len(timestamps))
+        position = len(data)
+        attachment = struct.pack("<2s10xqi16s8s80s", b"A1", position, 0, bytes(16), b"CZTIMS", b"TimeStamps")
+        payload = struct.pack("<II", 8 + slots * 8, slots) + struct.pack(f"<{len(values)}d", *values)
+        header = (struct.pack("<Q8x", len(payload)) + attachment).ljust(256, b"\0")
+        data += segment("ZISRAWATTACH", header + payload)
+        attachment_directory = len(data)
+        data += segment("ZISRAWATTDIR", struct.pack("<I", 1) + bytes(252) + attachment)
+        struct.pack_into("<Q", data, 104, attachment_directory)
     path.write_bytes(data)
 
 
@@ -147,6 +159,84 @@ class Pipeline(unittest.TestCase):
         fixture(self.source, [[0]])
         for args in [("--factor", 0), ("--fps", "nan"), ("--fps", "10oops"), ("--downsample", 3), ("--channel", 9)]:
             self.run_tool(self.output, *args, ok=False)
+
+    def test_select_exact_range_without_neighbor_blending(self):
+        fixture(self.source, [[0], [10000], [20000], [30000], [65535]])
+        raw = self.convert("--start", 1, "--end", 4, "--factor", 2)
+        # LUT conversion rounds 16-bit levels to 8-bit before interpolation.
+        self.assertEqual(raw, b"".join(bytes([v]) * 48 for v in [39, 59, 78, 98, 117]))
+        self.output = self.root / "limited.mkv"
+        raw = self.convert("--start", 3, "--limit", 1)
+        self.assertEqual(raw, bytes([117]) * 48)
+        for options in [("--start", 5), ("--end", 6), ("--start", -1),
+                        ("--start", 3, "--end", 3), ("--end", 4, "--limit", 2)]:
+            self.run_tool(self.root / "invalid.mp4", *options, ok=False)
+
+    def test_timestamp_attachment_and_acquisition_rate(self):
+        times = [0., .15, .29, .44]
+        fixture(self.source, [[0], [10000], [20000], [30000]], timestamps=times, timestamp_slots=20)
+        csv = self.root / "times.csv"
+        self.run_tool("--inspect", "--timestamps", csv)
+        self.assertEqual([float(x.split(",")[2]) for x in csv.read_text().splitlines()[1:]], times)
+        self.run_tool("--timestamps", csv, ok=False)
+        raw = self.convert("--start", 1, "--end", 4, "--fps", "acquisition", "--factor", 2)
+        self.assertEqual(len(raw), 5 * 48)
+        info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(self.output)]))["streams"][0]
+        a, b = map(int, info["r_frame_rate"].split("/"))
+        self.assertAlmostEqual(a / b, 4 / .29, places=4)
+
+    def test_invalid_or_missing_timestamps(self):
+        for times in [[0, 0], [0, float("nan")], [1, .5], [0]]:
+            fixture(self.source, [[0], [65535]], timestamps=times)
+            self.run_tool("--inspect", ok=False)
+        fixture(self.source, [[0], [65535]])
+        self.run_tool(self.output, "--fps", "acquisition", ok=False)
+        self.run_tool("--timestamps", self.root / "times.csv", ok=False)
+        fixture(self.source, [[0]], timestamps=[0])
+        self.run_tool(self.output, "--fps", "acquisition", ok=False)
+
+    def test_batch_segments_are_independent_and_manifest_matches(self):
+        fixture(self.source, [[v] for v in [0, 10000, 20000, 30000, 40000, 65535]],
+                timestamps=[0, .1, .2, .3, .4, .5])
+        csv = self.root / "segments.csv"
+        csv.write_text("label,start_frame,end_frame_exclusive,nominal_hz\nslow,0,2,0.5\nmedium,2,4,1\nfast,4,6,2\n")
+        out = self.root / "clips"
+        self.run_tool(out, "--segments", csv, "--fps", "acquisition", "--encoder", "ffv1", "--factor", 2)
+        report = json.loads((out / "segments.json").read_text())
+        self.assertEqual(len(report["segments"]), 3)
+        for item, values in zip(report["segments"], [[0, 20, 39], [78, 98, 117], [156, 206, 255]]):
+            raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(out / item["video"]),
+                                           "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            self.assertEqual(raw, b"".join(bytes([v]) * 48 for v in values))
+            self.assertEqual(item["video_frames"], 3)
+            self.assertEqual(item["source_frames"], 2)
+            self.assertAlmostEqual(item["video_fps"], 20)
+        before = (out / "slow.mkv").read_bytes()
+        self.run_tool(out, "--segments", csv, "--encoder", "ffv1", ok=False)
+        self.assertEqual((out / "slow.mkv").read_bytes(), before)
+
+    def test_reject_invalid_batch_before_any_video(self):
+        fixture(self.source, [[0], [65535], [0], [65535]])
+        csv = self.root / "segments.csv"
+        for rows in ["a,0,3,0.5\nb,2,4,1", "a,0,2,0.5\nb,2,5,1", "a,0,2,0.5\na,2,4,1",
+                     "../unsafe,0,2,1", "a,0,2,nan", "a,2,2,1", "a,-1,2,1"]:
+            csv.write_text("label,start_frame,end_frame_exclusive,nominal_hz\n" + rows + "\n")
+            out = self.root / "badclips"
+            self.run_tool(out, "--segments", csv, ok=False)
+            self.assertFalse(out.exists())
+
+    def test_batch_rolls_back_on_later_encoder_failure(self):
+        fixture(self.source, [[0], [65535], [0], [65535]])
+        csv = self.root / "segments.csv"
+        csv.write_text("label,start_frame,end_frame_exclusive,nominal_hz\na,0,2,0.5\nb,2,4,1\n")
+        out = self.root / "rollback"
+        shim = self.root / "ffmpeg-shim.py"
+        shim.write_text("#!/usr/bin/env python3\nimport os,sys\n"
+                        "if os.path.basename(sys.argv[-1]).startswith('b.partial.'): sys.exit(7)\n"
+                        "os.execvp('ffmpeg',['ffmpeg',*sys.argv[1:]])\n")
+        shim.chmod(0o755)
+        self.run_tool(out, "--segments", csv, "--encoder", "ffv1", "--ffmpeg", shim, ok=False)
+        self.assertFalse(list(out.iterdir()))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 """Pretrained-model translation check and a reverse-time tracking audit.
 
 Round-trip consistency detects some failures, but is NOT a ground-truth accuracy
-measurement. All errors are exported in original-frame pixels.
+measurement. Tracking errors use original-video pixels; forward-equivalence
+differences retain native model units (model pixels or logits).
 """
 import argparse
 import json
@@ -35,6 +36,8 @@ def main():
     scale = np.array([w / size, h / size], np.float32)
     with np.load(args.run / "tracks.npz", allow_pickle=False) as data:
         tracks, visible, query_xy = data["tracks"], data["visible"], data["query_xy"]
+        original_frames = (data["is_original_observation"] if "is_original_observation" in data.files
+                           else np.ones(tracks.shape[1], bool))
     torch.set_num_threads(4)
     torch.manual_seed(0)
     model = tapir_model.TAPIR(pyramid_level=1, feature_extractor_chunk_size=4).eval()
@@ -43,12 +46,18 @@ def main():
     started = time.monotonic()
 
     def infer(images, xy):
-        video = torch.from_numpy(images.copy())[None].to(args.device, torch.float32) / 127.5 - 1
+        features = dt.feature_grids_batched(model, images, args.device, config.get("feature_frame_batch", 8))
+        first_features = tapir_model.FeatureGrids(tuple(f[:, :1] for f in features.lowres),
+                                                 tuple(f[:, :1] for f in features.hires), features.resolutions)
+        video = dt.normalize_frames(images[:1], args.device)
         queries = torch.from_numpy(dt.to_queries(xy, (h, w), size))[None].to(args.device)
-        result = model(video, queries, query_chunk_size=16)
-        output = result["tracks"][0].cpu().numpy() * scale
-        confidence = ((1 - result["occlusion"].sigmoid()) * (1 - result["expected_dist"].sigmoid()))[0].cpu().numpy()
-        return output, dt.reliable(output, confidence, w, h, .5)
+        qf = model.get_query_features(video, False, queries, first_features)
+        trajectories = model.estimate_trajectories((size,size), False, features, qf, queries, 16)
+        result = {key: torch.stack(trajectories[key][model.num_pips_iter::model.num_pips_iter]).mean(0)[0]
+                  for key in ("tracks", "occlusion", "expected_dist")}
+        output = result["tracks"].cpu().numpy() * scale
+        confidence = ((1 - result["occlusion"].sigmoid()) * (1 - result["expected_dist"].sigmoid())).cpu().numpy()
+        return output, dt.reliable(output, confidence, w, h, config["confidence_threshold"])
 
     with torch.inference_mode():
         # Known asymmetric translation catches swaps of x/y, normalization and
@@ -72,7 +81,7 @@ def main():
         video = torch.from_numpy(synthetic)[None].to(args.device, torch.float32) / 127.5 - 1
         queries = torch.from_numpy(dt.to_queries(query_xy[selected[:8]], (h, w), size))[None].to(args.device)
         reference = model(video, queries, query_chunk_size=8)
-        features = model.get_feature_grids(video, False)
+        features = dt.feature_grids_batched(model, synthetic, args.device, 2)
         first = tapir_model.FeatureGrids(tuple(f[:, :1] for f in features.lowres),
                                          tuple(f[:, :1] for f in features.hires), features.resolutions)
         qf = model.get_query_features(video[:, :1], False, queries, first)
@@ -94,18 +103,23 @@ def main():
             mutual = visible[selected] & reverse_visible[:, ::-1]
             disagreement = np.linalg.norm(reverse_tracks[:, ::-1] - tracks[selected], axis=-1)
             errors = disagreement[mutual]
+            original_errors = disagreement[mutual & original_frames[None]]
             reverse_summary.update(
                 endpoint_error_px_percentiles=np.percentile(closure, [50, 95, 100]).tolist(),
                 endpoint_return_visible=int(reverse_visible[:, -1].sum()),
                 mutually_visible_fraction=float(mutual.mean()),
                 trajectory_disagreement_px_percentiles=np.percentile(errors, [50, 95, 100]).tolist() if errors.size else [],
+                original_observation_disagreement_px_percentiles=np.percentile(original_errors, [50,95,100]).tolist() if original_errors.size else [],
+                original_observation_frames=int(original_frames.sum()),
                 endpoint_within_2_model_pixels=int((closure <= 2 * max(scale)).sum()),
                 threshold_source_pixels=float(2 * max(scale)))
             dt.atomic_npz(args.run / "reverse_audit.npz", point_id=selected,
                           reverse_tracks=reverse_tracks, reverse_visible=reverse_visible,
                           endpoint_error_px=closure, mutual_visible=mutual,
                           trajectory_disagreement_px=disagreement)
-    result = dict(translation=translation, official_forward_equivalence=equivalence,
+    result = dict(source_sha256=config["source_sha256"], tracks_sha256=dt.sha256(args.run / "tracks.npz"),
+                  checkpoint_sha256=dt.CHECKPOINT_SHA256,
+                  translation=translation, official_forward_equivalence=equivalence,
                   reverse_consistency=reverse_summary, seconds=time.monotonic() - started,
                   interpretation="Consistency checks, not ground-truth cell or material-point accuracy")
     dt.atomic_json(args.run / "validation.json", result)

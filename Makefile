@@ -6,8 +6,12 @@ endif
 CXXFLAGS ?= -O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic
 LDLIBS += $(shell xml2-config --libs)
 
-.PHONY: all test test-tracking
+.PHONY: all split test test-tracking
 all: build/czi-video
+
+split: build/czi-video
+	build/czi-video sine_frequency_sweep_somites_PSM.czi output/frequency_split \
+	  --segments config/frequency_segments.csv --fps acquisition --factor 6 --encoder libx264 --threads 4
 
 build/czi-video: src/main.cpp
 	mkdir -p build

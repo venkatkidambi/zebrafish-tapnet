@@ -15,6 +15,14 @@ import dense_track as dt
 
 
 class Tracking(unittest.TestCase):
+    def test_reversed_singleton_frame_normalization(self):
+        frames = np.arange(4*3*5*3, dtype=np.uint8).reshape(4,3,5,3)
+        before = frames.copy()
+        for view in (frames, frames[::-1], frames[::-1][:1]):
+            normalized = dt.normalize_frames(view, "cpu").numpy()[0]
+            np.testing.assert_allclose(normalized, view.astype(np.float32)/127.5-1, rtol=0, atol=0)
+        np.testing.assert_array_equal(frames, before)
+
     def test_rectangular_coordinates_and_pixel_centers(self):
         xy = dt.seed_grid(np.ones((60, 120), bool), 20)
         np.testing.assert_array_equal(xy[0], [10.5, 10.5])
@@ -44,6 +52,35 @@ class Tracking(unittest.TestCase):
         np.testing.assert_array_equal(dt.reliable(tracks, confidence, 100, 50, .5),
                                       [True, False, False, False, False, False, False])
 
+    def test_interpolated_input_provenance_and_direct_render_positions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "segments.json"
+            manifest = dict(factor=6, width=160, height=96, segments=[dict(
+                video="clip.mp4", video_frames=13, video_fps=60, start_frame=65,
+                source_timestamps_seconds=[9.4,9.5,9.6], nominal_hz=1, label="1_hz")])
+            path.write_text(json.dumps(manifest))
+            info = dict(frames=13, width=160, height=96, fps=60)
+            metadata, arrays = dt.input_provenance(root / "clip.mp4", info, path)
+            self.assertEqual(metadata["original_observations"], 3)
+            self.assertEqual(metadata["synthetic_input_frames"], 10)
+            np.testing.assert_array_equal(np.flatnonzero(arrays["is_original_observation"]), [0,6,12])
+            np.testing.assert_array_equal(arrays["czi_frame_index"][[0,6,12]], [65,66,67])
+            self.assertEqual(arrays["czi_frame_index"][1], -1)
+            self.assertAlmostEqual(arrays["acquisition_time_seconds"][3], 9.45)
+            # Factor 1 must keep every prediction, including non-linear changes
+            # on synthetic input frames, without interpolating source anchors.
+            tracks = np.random.default_rng(42).normal(size=(4,13,2)).astype(np.float32)
+            visible = np.ones((4,13), bool)
+            for index in range(13):
+                xy, good = dt.interpolate_tracks(tracks, visible, index, 1)
+                np.testing.assert_array_equal(xy, tracks[:,index])
+                self.assertTrue(good.all())
+            with self.assertRaises(ValueError):
+                dt.input_provenance(root / "wrong.mp4", info, path)
+            with self.assertRaises(ValueError):
+                dt.input_provenance(root / "clip.mp4", {**info,"frames":12}, path)
+
     def test_query_feature_sampling_matches_full_video(self):
         import torch
         from tapnet.torch import tapir_model
@@ -66,9 +103,10 @@ class Tracking(unittest.TestCase):
             root = Path(tmp)
             video = root / "input with spaces.mp4"
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                            "color=black:size=160x96:rate=30", "-frames:v", "7",
+                            "color=black:size=160x96:rate=888446/21441", "-frames:v", "7",
                             "-c:v", "libx264", str(video)], check=True)
-            dt.atomic_json(root / "run.json", dict(points=1, video=dict(width=160, height=96, frames=3, fps=10)))
+            dt.atomic_json(root / "run.json", dict(points=1, video=dict(width=160, height=96, frames=3,
+                                                                      fps=dt.probe(video)["fps"] / 3)))
             tracks = np.array([[[20.5, 80.5], [40.5, 80.5], [60.5, 80.5]]], np.float32)
             dt.atomic_npz(root / "tracks.npz", tracks=tracks, visible=np.ones((1, 3), bool), query_xy=tracks[:, 0])
             args = types.SimpleNamespace(run=root, video=video, output=root / "result.mp4", factor=3, radius=2)
@@ -89,6 +127,27 @@ class Tracking(unittest.TestCase):
             args.output = root / "wrong.mp4"
             args.factor = 6
             with self.assertRaises(ValueError):
+                dt.render(args)
+            self.assertFalse(args.output.exists())
+
+            # Direct rendering on the interpolated input preserves its exact
+            # non-integer rate and refuses an unrelated video with equal shape.
+            dt.atomic_json(root / "run.json", dict(points=1, video=dt.probe(video),
+                                                   source_sha256=dt.sha256(video)))
+            direct_tracks = np.array([[[20.5,80.5],[50.5,80.5],[30.5,80.5],[60.5,80.5],
+                                       [40.5,80.5],[70.5,80.5],[60.5,80.5]]], np.float32)
+            dt.atomic_npz(root / "tracks.npz", tracks=direct_tracks, visible=np.ones((1,7), bool),
+                          query_xy=direct_tracks[:,0])
+            args.factor, args.output = 1, root / "direct.mp4"
+            dt.render(args)
+            self.assertEqual(dt.probe(args.output), dt.probe(video))
+            self.assertEqual(json.loads(args.output.with_suffix(".json").read_text())["factor"], 1)
+            wrong = root / "other.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=red:size=160x96:rate=888446/21441", "-frames:v", "7",
+                            "-c:v", "libx264", str(wrong)], check=True)
+            args.video, args.output = wrong, root / "mismatched.mp4"
+            with self.assertRaisesRegex(ValueError, "exactly the video"):
                 dt.render(args)
             self.assertFalse(args.output.exists())
 

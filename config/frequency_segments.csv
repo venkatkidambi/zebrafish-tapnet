@@ -1,0 +1,4 @@
+label,start_frame,end_frame_exclusive,nominal_hz
+0p5_hz,0,64,0.5
+1_hz,65,100,1
+2_hz,101,119,2
