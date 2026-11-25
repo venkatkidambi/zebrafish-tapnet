@@ -464,6 +464,108 @@ Method references: [HDBSCAN](https://scikit-learn.org/stable/modules/generated/s
 [higher-order motion compatibility](https://www.mia.uni-saarland.de/ochs/ochs_cvpr2012.pdf),
 [sparse eigensolver](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.linalg.eigsh.html).
 
+## Six continuous motion-feature analyses (0.5 Hz only)
+
+`scripts/motion_features.py` reuses the validated tracking and prior rigid
+registration to extract all six requested feature families. It reads the same
+9,736 eligible trajectories at 64 acquired timestamps. No TAP inference, video
+rendering, cell segmentation, or clustering is repeated. The C++ pipeline and
+existing videos, tracks, and clustering outputs remain unchanged.
+
+The output is `output/features/0p5_hz/`:
+
+| File | Contents |
+| --- | --- |
+| `feature_report.pdf`, `figures/01_*.png` through `08_*.png` | Results, continuous maps, scale/reference controls, prediction checks, and full methods |
+| `REPORT.txt`, `methods.json` | Readable findings and exact definitions, gates, assumptions, references, limitations |
+| `features.npz` | Per-point features, time-resolved deformation tensors, cycle-return vectors, harmonic fits, controls |
+| `point_features.csv` | All original 9,935 point IDs; 199 excluded rows have empty feature fields |
+| `distance_curves.csv` | Binned response similarity versus distance, with shuffled-response controls |
+| `summary.json`, `presentation.json`, `verification.json` | Numerical summaries, provenance, settings, plot limits, artifact hashes, independent audit |
+
+**Deformation and non-affinity.** Fixed neighborhoods use actual first-frame
+tracked positions, with radii 32, 64, and 96 original pixels. The primary radius
+is 64 pixels. Every neighbor within the radius is included except the center;
+Gaussian spatial weights have sigma=radius/2 and are multiplied by the
+neighbor's confidence at the reference and current time. Center-relative
+weighted least squares fits `d_ij(t) = F_i(t) d_ij(0)`. There is no local robust
+reweighting. At each time, the center must be visible, effective neighbor count
+must be at least 12, the spatial Gram condition must be <=25, and det(F)>0.
+Scalar descriptors require valid local fits at >=90% of acquired times.
+
+Green-Lagrange strain is `E=(F.T F-I)/2`; area change is det(F)-1, and rotation
+is the angle of the proper polar factor. Robust first-harmonic fits of the
+strain tensor use Frobenius-isometric packing `[Exx,Eyy,sqrt(2)*Exy]`. Reported
+cyclic strain is the RMS Frobenius norm of the fitted oscillatory tensor, not
+one axial strain. Principal cyclic extrema exclude the offset and drift;
+compression and extension extrema therefore mirror by construction for a
+single harmonic. Extension axes require sufficient signal and principal
+eigenvalue separation; isotropic or weak deformation has no assigned axis.
+Non-affinity is sqrt(weighted temporal mean D2min), where D2min is the weighted
+mean squared residual of the local affine fit, in original pixels squared.
+
+**Cycle reversibility.** Compare observed tissue-relative positions at t and
+t+2 seconds using acquisition times. The endpoint is bracketed by acquired
+samples, with no extrapolation. Save both the uncorrected return and a version
+corrected for the estimated first-harmonic interpolation bias; retain linear
+drift. Overlapping intervals are not independent cycles. Also compute
+neighbor-configuration return, interval strain, and interval D2min using
+interval-start relative coordinates and the same initial neighbor membership.
+These neighborhood measures use uncorrected interpolated endpoints.
+
+**Coordination and direction.** Local normalized four-coefficient response
+similarity and circular phase statistics use signal-qualified neighbors.
+Distance curves use at most 600,000 sampled pairs, deduplicated, with shuffled
+controls; no forced correlation-length fit is applied. Raw and tissue-relative
+responses use different signal masks. Ellipse major/minor amplitudes, ratio,
+and axis follow from SVD of the existing cosine/sine coefficient matrix. Weak
+or nearly circular trajectories have no assigned axis. Angles are modulo180
+degrees, clockwise from image-right because image y increases downward.
+
+**Waveform and cycle variability.** Fit intercept, linear trend, and sine/cosine
+terms at 0.5 and 1 Hz, using confidence-weighted radial Huber IRLS. Compare one
+and two harmonics by predicting each of four omitted two-second blocks; retain
+the partial fifth block in training. Separately fit each complete cycle with
+both harmonics and compute first-harmonic RMS-amplitude CV and projected-phase
+circular SD. Including the second harmonic prevents a known source of false
+cycle variability from an omitted periodic component. First-harmonic-only cycle
+fits are retained as sensitivity controls. Signal gates are heuristic, not
+significance tests or confidence intervals.
+
+Sparse moment operators process all observation times without a dense N-by-N
+matrix. Controls include three radii, complementary checkerboard neighbor
+subsets, confidence>=0.8, omitted cycles, raw/rigid-frame invariance, and
+shuffled-response distance curves. The numerical run takes about 25 seconds on
+four CPU threads; compression and figures are additional. An additional affine
+fit with free neighborhood translation checks dependence on central-tracer
+motion, particularly at asymmetric boundary neighborhoods. Its residual is a
+patch-fit residual, distinct from classic center-relative D2min. Dense point coverage
+does not imply equally fine independent spatial resolution.
+
+```sh
+make test-features
+# A new output path is required; prior outputs are preserved.
+.venv/bin/python scripts/motion_features.py output/clustering/0p5_hz output/features/new_0p5_hz
+.venv/bin/python scripts/present_motion_features.py output/features/new_0p5_hz
+.venv/bin/python scripts/verify_motion_features.py output/features/new_0p5_hz
+```
+
+Thirteen synthetic tests cover affine stretch/shear, rigid rotation, singular and
+missing support, independent direct affine fitting, exact-lag interpolation and
+drift, cycle configuration, harmonics and omitted-cycle prediction, waveform
+omission bias, ellipse/isotropic-axis masking, circular phase wrap, and the
+actual half-pixel seed-grid checkerboard split and corrupted boundary centers. The separate real-data audit
+uses direct weighted least squares and scalar IRLS to check saved calculations,
+as well as IDs, CSV joins, timestamps, summary statistics, and source hashes.
+
+These are **image-tracer kinematics**, not identified cells, verified cell
+rearrangements, 3D volume change, stiffness, viscosity, force, or energy
+dissipation. Non-affinity can include smooth deformation curvature, out-of-plane
+motion, and tracking error. Harmonics can originate in the forcing or imaging
+pipeline. The prior reverse-track audit is not a calibrated noise model; four
+cycles and thousands of correlated tracers are not independent biological
+replicates. Full limitations and primary method references are in the report.
+
 ## CZI support and data interpretation
 
 The reader supports a single-part, uncompressed, full-resolution Gray16 CZI with
