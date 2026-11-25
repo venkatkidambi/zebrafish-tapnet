@@ -6,7 +6,7 @@ endif
 CXXFLAGS ?= -O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic
 LDLIBS += $(shell xml2-config --libs)
 
-.PHONY: all split test test-tracking
+.PHONY: all split test test-tracking test-analysis
 all: build/czi-video
 
 split: build/czi-video
@@ -22,3 +22,6 @@ test: build/czi-video
 
 test-tracking:
 	.venv/bin/python tests/test_tracking.py
+
+test-analysis:
+	.venv/bin/python tests/test_kinematic_analysis.py

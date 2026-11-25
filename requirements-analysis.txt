@@ -1,0 +1,5 @@
+# Additional CPU-only analysis dependencies; reuse requirements-tracking.txt.
+scipy==1.18.1
+scikit-learn==1.9.1
+matplotlib==3.11.2
+threadpoolctl==3.8.0

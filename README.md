@@ -348,6 +348,122 @@ Method references: [Google TAP repository](https://github.com/google-deepmind/ta
 [Google's dense BootsTAPIR example](https://github.com/google-deepmind/romo/blob/main/dense_tracks.py),
 [BootsTAP](https://bootstap.github.io/).
 
+## 0.5 Hz kinematic analysis
+
+The completed analysis uses only `output/tracking/0p5_hz` and no cell/nuclear
+annotations or image-appearance features. Its inputs and the other frequency
+results are preserved. Start with the
+[five-page report](output/clustering/0p5_hz/analysis_report.pdf),
+[continuous response maps](output/clustering/0p5_hz/figures/response_maps.png),
+or [candidate group maps](output/clustering/0p5_hz/figures/group_maps.png).
+The [HDBSCAN movie](output/clustering/0p5_hz/hdbscan.mp4) and
+[spectral movie](output/clustering/0p5_hz/spectral.mp4) retain the source video's
+379 frames, 1920 × 1920 resolution and exact playback rate. Movie positions
+are the saved TAP predictions; cluster labels stay fixed for each point.
+
+**Finding:** the tested methods do not establish distinct, stable kinematic
+domains. Of 9,935 tracks, 9,736 meet the acquisition-frame coverage gate.
+Total-motion HDBSCAN finds one density core of 4,411 points; after removing
+best-fitting tissue translation/rotation it finds only a 152-point core.
+Unassigned points are not a second class, and core membership is sensitive to
+cycle omission and clustering settings. The three-region spectral candidate
+matches the geometry-only partition with adjusted Rand index **0.9993** and
+only **0.0009%** mean omitted-block prediction improvement over that control.
+Its apparent temporal stability therefore does not establish motion-specific
+groups. The number three is an exploratory resolution, not a cell count.
+
+Median major-axis oscillation amplitude is **30.31 pixels** in total motion
+and **3.39 pixels** after rigid alignment. The continuous maps preserve spatial
+variation that discrete labels do not describe reliably. The tracking audit's
+6.66-pixel median round-trip discrepancy is not a calibrated error SD; small
+relative responses and cell-scale patterns need independent confirmation.
+
+Method and controls:
+
+- Fits use the **64 acquired timestamps**, spanning 9.122 seconds. The 315
+  blended input frames do not enter statistical fits. Their influence on the
+  upstream TAP predictions remains. Four complete two-second blocks can be
+  omitted; the remaining partial fifth block is retained, not fabricated.
+- Visibility at the first frame and at least 90% of acquired frames define
+  eligibility. Confidence is a heuristic weight, not inverse error variance.
+  Vectorized robust fits estimate intercept, linear drift and sine/cosine
+  coefficients at the protocol's 0.5 Hz frequency for both coordinates.
+- Proper 2D rigid registration removes best-fitting translation and rotation,
+  without removing scale or shear. Both total and tissue-relative responses
+  are analyzed. This does not distinguish camera motion from tissue motion.
+- HDBSCAN uses `[cos_x, cos_y, sin_x, sin_y]` in pixel units, with one common
+  scaling factor, `min_cluster_size=100`, `min_samples=20`, and a single cluster
+  allowed. Absolute position is excluded. Parameter, confidence, 16-pixel-grid
+  and block-omission checks are reported for both response representations.
+- The spectral graph connects up to 24 initial spatial neighbors within 32
+  pixels. Reciprocal local-affine prediction residuals of the harmonic
+  coefficient field, plus gradient disagreement, define motion incompatibility.
+  This accommodates locally affine rotation/shear. It is a custom efficient
+  graph, not a reproduction of a published higher-order hypergraph method.
+- Gaussian motion affinities use a 3.75-pixel regularization floor (one model
+  pixel), not an estimated noise SD. Checks halve/double the bandwidth, remove
+  that floor, change neighbor count, thin the grid, tighten confidence, omit
+  blocks, permute motion features, and remove motion information entirely.
+- Candidate K ranges from 2 to 8. Selection maximizes the log eigengap-ratio
+  excess over geometry, subject to groups containing at least 1%/50 points.
+  This chooses a display partition; it does not test whether discrete groups
+  exist. Block diagnostics hold the selected K fixed and are not independent
+  validation of K selection. Group-affine prediction is compared with an
+  equally sized geometry partition and a global affine response.
+
+The complete numerical analysis took **about 17 seconds on four CPU
+threads**, including controls. Its 120,087-edge sparse graph uses **2.79 MiB**
+of CSR storage, not the program's total memory. No dense point-pair matrix,
+GPU inference, or C++ conversion rerun is required. Plotting and video encoding
+are separate. Overlays use vectorized point rasterization and bounded streaming
+into FFmpeg, avoiding a Python loop over individual points.
+
+Artifacts in `output/clustering/0p5_hz/`:
+
+| File | Purpose |
+| --- | --- |
+| `analysis_report.pdf`, `figures/*.png` | Summary, continuous maps, candidate labels, response distributions and controls |
+| `hdbscan.mp4`, `spectral.mp4` | Full-resolution candidate-label overlays with interpretation in the legend |
+| `analysis.npz` | Coefficients, rigid transforms, amplitudes/phases, labels, graph edges, eigenvectors and stability |
+| `point_groups.csv` | All 9,935 original point IDs and method-specific labels for later biological comparison |
+| `summary.json` | Settings, all control results, input/code hashes, versions and timing |
+| `rendering.json`, `verification.json` | Video provenance, decoded counts/rates and numerical/file integrity checks |
+
+Labels are `-2` for insufficient tracking/spatial support, `-1` for HDBSCAN
+unassigned points, and nonnegative for method-specific groups. In `analysis.npz`,
+full-length label arrays join to `point_id`; fitted arrays and HDBSCAN membership
+strengths join to `selected_point_id`; spectral embeddings/stability join to
+`spectral_point_id`. Membership strengths are not biological probabilities.
+Phase maps use the common raw-motion axis and phase, not a recorded actuator
+phase. Total-motion phases have 5th/95th percentiles of -3.03/+3.58 degrees.
+Subtracting common motion can create a 180-degree relative-phase flip for points
+moving less than the common response; that is not evidence of opposite-phase
+cells. Gray phase points fail a heuristic amplitude-to-residual gate. Plotted
+interquartile response bands describe points, not confidence intervals.
+
+```sh
+.venv/bin/python -m pip install -r requirements-analysis.txt
+make test-analysis
+# Choose a fresh directory to reproduce; the analysis refuses overwrite.
+.venv/bin/python scripts/kinematic_analysis.py output/tracking/0p5_hz output/clustering/new_0p5_hz
+.venv/bin/python scripts/present_kinematics.py plots output/clustering/new_0p5_hz
+.venv/bin/python scripts/present_kinematics.py render output/clustering/new_0p5_hz
+.venv/bin/python scripts/verify_kinematics.py output/clustering/new_0p5_hz
+```
+
+Nine synthetic tests cover irregular-time harmonic recovery, missing data,
+outliers, rigid-registration conventions and retention of deformation,
+affine-invariant graph affinities, recovery of a known motion boundary,
+density-cluster recovery, label permutation, group prediction, zero-motion
+controls and rasterization.
+The final integrity audit independently checks saved fit statistics, rigid
+transforms, IDs, CSV labels, observation timestamps, hashes and decoded videos.
+
+Method references: [HDBSCAN](https://scikit-learn.org/stable/modules/generated/sklearn.cluster.HDBSCAN.html),
+[trajectory motion segmentation](https://lmb.informatik.uni-freiburg.de/people/brox/pub/brox_eccv10.pdf),
+[higher-order motion compatibility](https://www.mia.uni-saarland.de/ochs/ochs_cvpr2012.pdf),
+[sparse eigensolver](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.linalg.eigsh.html).
+
 ## CZI support and data interpretation
 
 The reader supports a single-part, uncompressed, full-resolution Gray16 CZI with
