@@ -224,7 +224,7 @@ struct Dataset {
 };
 
 struct Options {
-    std::string input,output,encoder="auto",mode="linear",ffmpeg="ffmpeg",segments,timestampOutput;
+    std::string input,output,encoder="auto",mode="linear",ffmpeg="ffmpeg",segments,timestampOutput,planeIndexOutput;
     double fps=10;
     int factor=6, downsample=1, limit=0, channel=-1, threads=4, start=0, end=-1;
     bool inspect=false, acquisitionFps=false;
@@ -244,6 +244,7 @@ static void help() {
       "  --end N            Exclusive source frame ordinal (default: end of file)\n"
       "  --segments PATH    CSV: label,start_frame,end_frame_exclusive,nominal_hz\n"
       "  --timestamps PATH  Export original CZI timestamps as CSV (no video needed)\n"
+      "  --plane-index PATH Export validated raw16 plane offsets/metadata as JSON\n"
       "  --threads N        FFmpeg worker threads (default 4)\n"
       "  --ffmpeg PATH      FFmpeg executable\n"
       "Existing output files are never overwritten. FFV1 requires .mkv.\n";
@@ -261,6 +262,7 @@ static Options options(int argc,char** argv) {
             else if (a=="--ffmpeg") o.ffmpeg=v;
             else if (a=="--segments") o.segments=v;
             else if (a=="--timestamps") o.timestampOutput=v;
+            else if (a=="--plane-index") o.planeIndexOutput=v;
             else if (a=="--fps") {
                 o.acquisitionFps=v=="acquisition";
                 if (!o.acquisitionFps) {o.fps=std::stod(v,&consumed);need(consumed==v.size(),"Invalid fps");}
@@ -280,7 +282,7 @@ static Options options(int argc,char** argv) {
         else if (o.output.empty()) o.output=a;
         else fail("Unexpected argument: "+a);
     }
-    need(!o.input.empty() && (o.inspect || !o.output.empty() || !o.timestampOutput.empty()),"Input/output required; see --help");
+    need(!o.input.empty() && (o.inspect || !o.output.empty() || !o.timestampOutput.empty() || !o.planeIndexOutput.empty()),"Input/output required; see --help");
     need(o.start>=0 && (o.end<0 || o.end>o.start),"Invalid source frame range");
     need(o.end<0 || !o.limit,"Use either --end or --limit");
     need(o.segments.empty() || (!o.start && o.end<0 && !o.limit && !o.output.empty() && !o.inspect),"--segments requires an output directory and cannot combine with --start/--end/--limit/--inspect");
@@ -485,6 +487,26 @@ static std::string timestampsCsv(const Dataset& d) {
     for (const auto& [t,channels]:d.frames) {(void)channels;out<<i++<<','<<t<<','<<d.timestamps.at(t)<<'\n';}
     return out.str();
 }
+static std::string planeIndexJson(const Dataset& d,const std::string& input) {
+    std::ostringstream out;out<<std::setprecision(17);
+    out<<"{\"schema\":1,\"source\":"<<jsonString(fs::absolute(input).string())
+       <<",\"source_bytes\":"<<d.file.size<<",\"width\":"<<d.width<<",\"height\":"<<d.height
+       <<",\"dtype\":\"<u2\",\"metadata_xml\":"<<jsonString(d.xml)<<",\"frames\":[";
+    size_t ordinal=0;
+    for (const auto& [t,channels]:d.frames) {
+        if (ordinal) out<<',';
+        out<<"{\"ordinal\":"<<ordinal++<<",\"czi_t\":"<<t<<",\"acquisition_seconds\":";
+        if (d.timestamps.count(t)) out<<d.timestamps.at(t); else out<<"null";
+        out<<",\"planes\":[";bool first=true;
+        for (auto [c,off]:channels) {
+            if (!first) out<<',';
+            first=false;
+            out<<"{\"channel\":"<<c<<",\"offset_bytes\":"<<off<<",\"bytes\":"<<size_t(d.width)*d.height*2<<'}';
+        }
+        out<<"]}";
+    }
+    out<<"]}\n";return out.str();
+}
 static void encodeClip(const Dataset& d,const Options& o,const Clip& clip,const std::string& codec,
                        const std::map<int,Lut>& tables,std::vector<uint8_t>& previous,
                        std::vector<uint8_t>& next,std::vector<uint8_t>& mixed) {
@@ -517,6 +539,7 @@ int main(int argc,char** argv) {
             std::cerr<<'\n';
         }
         if (!o.timestampOutput.empty()) publishText(o.timestampOutput,timestampsCsv(d));
+        if (!o.planeIndexOutput.empty()) publishText(o.planeIndexOutput,planeIndexJson(d,o.input));
         if (o.inspect || o.output.empty()) return 0;
         need(d.width%o.downsample==0 && d.height%o.downsample==0,"Downsample factor must divide both dimensions");
         int w=d.width/o.downsample,h=d.height/o.downsample;

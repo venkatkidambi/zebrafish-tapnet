@@ -102,6 +102,27 @@ class Pipeline(unittest.TestCase):
         expected = b"".join(bytes([v]) * (4*4*3) for v in [0, 128, 255, 128, 0])
         self.assertEqual(raw, expected)
 
+    def test_raw_plane_index_matches_original_16bit_pixels(self):
+        values = [[list(range(16)), 12345], [65535, list(range(100, 116))]]
+        fixture(self.source, values, expanded=True, stale=True, timestamps=[0., .145])
+        target = self.root / "raw planes.json"
+        self.run_tool("--plane-index", target)
+        index = json.loads(target.read_text())
+        data = self.source.read_bytes()
+        self.assertEqual(index["dtype"], "<u2")
+        self.assertEqual(index["source_bytes"], len(data))
+        self.assertEqual((index["width"], index["height"]), (4, 4))
+        for i, frame in enumerate(index["frames"]):
+            self.assertEqual(frame["ordinal"], i)
+            self.assertEqual(frame["acquisition_seconds"], [0., .145][i])
+            for plane in frame["planes"]:
+                expected = values[i][plane["channel"]]
+                expected = expected if isinstance(expected, list) else [expected]*16
+                self.assertEqual(list(struct.unpack_from("<16H", data, plane["offset_bytes"])), expected)
+        before = target.read_bytes()
+        self.run_tool("--plane-index", target, ok=False)
+        self.assertEqual(target.read_bytes(), before)
+
     def test_channel_color_and_single_channel(self):
         fixture(self.source, [[65535, 0], [0, 65535]])
         raw = self.convert("--factor", 2)

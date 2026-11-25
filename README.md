@@ -566,6 +566,75 @@ pipeline. The prior reverse-track audit is not a calibrated noise model; four
 cycles and thousands of correlated tracers are not independent biological
 replicates. Full limitations and primary method references are in the report.
 
+## Independent cell/nucleus correspondence (0.5 Hz)
+
+The user identifies green/Cam1 as membranes and red/Cam2 as nuclei inside the
+tissue (red objects outside can be fluorescent beads). `cell_segmentation.py`
+uses original, separate raw16 planes: nuclear detection and distance watershed
+seed a green membrane watershed. It never reads motion features. Reject
+ambiguous/edge/artifact cells using image evidence and require stable cell
+outlines and nuclear identities across nuclear thresholds ±15% and full versus
+half resolution. Ten acquired snapshots are segmented independently; cell IDs
+are local to each snapshot, not tracked identities. Automatic masks have no
+expert-annotated accuracy estimate.
+
+`cell_correspondence.py` joins actual predicted positions, using TAP's half-pixel
+raster convention, to accepted masks. Same-anchor within/across comparisons
+match distance, axial direction, tissue-edge distance, both channels' local
+intensity/texture, confidence and visibility. Cell pairs use 12–64px separation;
+smaller nuclear pairs use 6–32px and remain inside the same parent cell. Guards
+exclude uncertain boundary assignments (4px primary, 2/8px sensitivity).
+Compare four harmonic xy coefficients before/after a broad label-free spatial
+B-spline fit. Independently match boundary-near/far points within each cell for
+cyclic strain and local response-gradient enrichment. `adjust_cell_correspondence.py`
+adds paired regression for residual image/position/quality imbalance.
+
+Equal-cell averages and 128/256px spatial-block resampling avoid treating all
+tracers as independent. These conditional intervals do not quantify tracking or
+segmentation error or biological variability. Snapshot memberships and omitted
+cycle fits are sensitivity checks on one record. The masks are 2D sections;
+there is no force, stiffness, causal network or validated cell-type inference.
+
+The C++ reader's `--plane-index` exports validated offsets and metadata for the
+whole source CZI without rendering or copying image planes. Python memory-maps
+these offsets read-only. Segmentation uses compiled OpenCV/SciPy/scikit-image
+kernels; matching uses capped KD-tree neighborhoods and the smooth field has
+16 basis entries per point. No TAP inference is repeated and previous results
+are preserved. Main processing takes about 40s on four CPU threads, adjustment
+about 5s, and report rendering/verification about 5s combined on this machine.
+
+```sh
+rtk proxy .venv/bin/python -m pip install -r requirements-analysis.txt
+rtk proxy make all test test-cells
+# Both the index path and output directory must be new.
+rtk proxy build/czi-video sine_frequency_sweep_somites_PSM.czi --plane-index /tmp/new_cell_index.json
+rtk proxy .venv/bin/python scripts/cell_correspondence.py /tmp/new_cell_index.json output/cell_correspondence/new_0p5_hz
+rtk proxy .venv/bin/python scripts/adjust_cell_correspondence.py output/cell_correspondence/new_0p5_hz
+rtk proxy .venv/bin/python scripts/present_cell_correspondence.py output/cell_correspondence/new_0p5_hz
+rtk proxy .venv/bin/python scripts/verify_cell_correspondence.py output/cell_correspondence/new_0p5_hz
+```
+
+The completed run is in `output/cell_correspondence/0p5_hz/`: PDF/plain-text
+report, masks and overlays, all point assignments and candidate-cell quality
+scores, exact matched comparisons, complete effect summaries and provenance
+audit. First-frame segmentation retains 139 stable cells containing 5,172 of
+9,736 eligible tracers. The main cell comparison uses 596 matched anchors across
+123 cells; after broad-field removal its across-minus-within mismatch is
+−0.0304px (−1.93%; conditional 95% block interval −0.1204 to 0.0623px).
+It does not establish within-cell similarity beyond proximity/appearance.
+Adjusted primary boundary tests do not establish positive enrichment. Nuclear
+similarity is under-supported (six main comparisons; none with strict image
+matching), so it is inconclusive. These findings do not exclude spatially
+varying tissue response or true cell-scale mechanics below the present method's
+resolving ability. See the report for sensitivity-dependent exploratory results.
+
+Eleven synthetic tests cover image segmentation, raster coordinates, overlap
+ambiguity, matching constraints, known response/null cases, sparse affine-field
+removal, equal-cell aggregation and covariate adjustment. The independent audit
+checks 97,360 point/image joins, all saved matching calipers, 296 direct and 170
+adjusted effects, and input/code/artifact hashes. The C++ suite has 17 tests,
+including exact raw16 plane-offset export and overwrite protection.
+
 ## CZI support and data interpretation
 
 The reader supports a single-part, uncompressed, full-resolution Gray16 CZI with
