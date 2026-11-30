@@ -44,6 +44,10 @@ test-mechanics-videos:
 test-neighbor-phase:
 	.venv/bin/python tests/test_neighbor_phase.py
 
+.PHONY: test-motion-clusters
+test-motion-clusters:
+	.venv/bin/python tests/test_motion_clusters.py
+
 test-tracking-bias:
 	.venv/bin/python tests/test_tracking_bias.py
 

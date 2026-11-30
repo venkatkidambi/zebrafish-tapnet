@@ -1126,6 +1126,71 @@ anti-phase behavior, cancellation, weak signals and descriptive/reference
 separation. Artifact verification checks 300 direct neighborhood calculations,
 52,915 pairs, 3,000 preview pixels and all 379 video frames' metadata/timing.
 
+## Per-track PCA, phase and proximity clusters
+
+The [cluster video](output/native_crop/0p5_hz_full_tissue/motion_clusters/tracked_full_tissue_clusters.mp4)
+shows fixed cluster identities as colored points on black, with the original
+512×512 field, 379-frame timing and visibility. Gray points are unassigned,
+not one shared cluster. The [report](output/native_crop/0p5_hz_full_tissue/motion_clusters/REPORT.txt)
+and [diagnostic comparison](output/native_crop/0p5_hz_full_tissue/motion_clusters/cluster_diagnostics.png)
+describe the features, controls and limitations.
+
+A [tissue-background version](output/native_crop/0p5_hz_full_tissue/motion_clusters/tracked_full_tissue_clusters_on_tissue.mp4)
+places those same colored/gray points over the original native zebrafish images.
+It reuses the saved cluster identities and palette, with matching timing and
+point counts in every frame; the black-background version remains unchanged.
+Generate it with `rtk proxy .venv/bin/python scripts/render_cluster_overlay.py`
+(`--replace` to overwrite that derivative). Its manifest records source hashes,
+all-frame count agreement and an exact preview-pixel check against the source.
+
+Each track gets its own mean-centered 2D PCA using acquired observations.
+Phase is fitted at 0.5 Hz along that track's own principal axis, with an
+intercept and linear trend. Pair comparisons handle the joint PCA-axis/score
+sign ambiguity, preventing false 180° phase flips. PCA retains drift and common
+motion; no bulk subtraction or interpolated observations enter the features.
+
+Sparse complete-linkage clustering requires **every within-cluster pair** to
+have separation ≤12µm, axial difference ≤10°, and circular phase difference
+≤10°. Separation is bounded both initially and at every jointly visible
+acquired time. Each group must also be connected through initial contacts
+≤3.5µm, so long chains cannot join distant matching points. Minimum group size
+is four. The 12µm diameter is a provisional working scale, informed only by the
+11.06µm median equivalent diameter of earlier cell candidates; no cell labels
+or boundaries determine membership. Additional 8/16µm runs test size sensitivity.
+
+Of 4,375 tracks, 4,012 have identifiable baseline features and **3,111 tissue
+tracks** pass the feature/stability gates. The result contains **190 clusters**,
+with **158 entering the crop** and 2,476 colored points appearing there during
+the recording. Median cluster size is 16 points. The maximum observed diameter
+is **11.983µm**. Original displayed points remain present; unstable, exterior
+and undersized-group points are gray.
+
+Removing phase leaves the primary partition identical (**ARI 1.000**).
+Direction and proximity drive this result: proximity alone gives ARI **0.595**.
+Alternative ±8px tracking origins give ARI **0.645/0.652**, so some boundaries
+are sensitive to tracking context. These are exploratory local motion groups,
+not recovered cells or demonstrated discrete mechanical units. Parameter,
+feature-ablation, paired-shuffle and tracking-perturbation comparisons are saved.
+
+The complete analysis and controls took about **9 seconds**; primary clustering
+took **0.39 seconds**. It reuses the existing C++/TAP outputs and sparse local
+pairs, without a dense all-pairs temporal array or any tracking rerun.
+
+```sh
+rtk proxy make test-motion-clusters
+rtk proxy .venv/bin/python scripts/cluster_native_motion.py
+rtk proxy .venv/bin/python scripts/render_motion_clusters.py
+rtk proxy .venv/bin/python scripts/present_motion_clusters.py
+rtk proxy .venv/bin/python scripts/verify_motion_clusters.py
+```
+
+Analysis/rendering require `--replace` to overwrite their derived outputs.
+Nine synthetic tests cover PCA/phase identities, sign flips, isotropic motion,
+hard diameter/connectivity limits, anti-phase exclusion and agreement with
+independent SciPy complete linkage. Verification independently checks real-track
+PCA via SVD, every cluster's pairwise spatial/motion limits and connectivity,
+unique colors, preview pixels and all 379 frame counts against the source.
+
 ## Boundary-driven FEM pilot in the native 0.5 Hz crop
 
 The [FEM results folder](output/native_crop/0p5_hz_full_tissue/fem/)
