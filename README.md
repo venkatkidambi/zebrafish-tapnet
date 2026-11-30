@@ -959,6 +959,103 @@ rtk proxy .venv/bin/python scripts/verify_full_tissue.py
 rtk proxy .venv/bin/python scripts/plot_full_tissue_components.py
 ```
 
+## Native-crop mechanics heatmap videos
+
+Twelve videos and matching previews are in
+`output/native_crop/0p5_hz_full_tissue/mechanics/mechanics_videos/`.
+`README.txt` in that folder describes every quantity and its interpretation.
+
+| Video | Displayed quantity |
+| --- | --- |
+| `01_strain_magnitude.mp4` | Time-varying Green strain magnitude |
+| `02_strain_components.mp4` | Time-varying Exx, Eyy and tensor shear Exy |
+| `03_principal_strains.mp4` | Time-varying maximum/minimum principal Green strains |
+| `04_projected_area.mp4` | Time-varying projected area change relative to frame zero |
+| `05_rotation.mp4` | Time-varying polar rotation; positive clockwise in image coordinates |
+| `06_nonaffine_residual.mp4` | Time-varying residual RMS at the saved affine fit |
+| `07_cycle_response_and_reliability.mp4` | Strain harmonic RMS, available-control floor and unchanged reliability classes |
+| `08_strain_scale_comparison.mp4` | All fitted strain responses at 13.5/20.3/27.0 µm diameters, with qualification marks |
+| `09_rotation_amplitude_scales.mp4` | Rotation oscillation amplitude at those three scales |
+| `10_nonaffine_rms_scales.mp4` | Recording-wide non-affine RMS at those three scales |
+| `11_area_response_summary.mp4` | Area amplitude, available-control floor, qualification marks and exploratory fitted relative phase |
+| `12_strain_response_summary.mp4` | Strain-component amplitudes, principal extrema and exploratory fitted reference extension axis |
+
+Videos **01–06 change with time**. Videos **07–12 move the existing full-record
+summary values with their tracked samples**; their amplitudes/phases are not new
+framewise measurements. Every image panel retains the native 512×512 field,
+with its legends outside the crop. The primary gauge diameter is 20.3 µm.
+
+The 379-frame displays reuse the existing C++ blended video and its timing;
+only 64 acquired observations underpin the fields. Between observations, point
+positions and saved deformation gradients are interpolated for display, and
+strain/area/rotation are derived consistently from that gradient. Residual RMS
+is interpolated directly. Both endpoints must be valid. Frames are explicitly
+labeled as acquired or display interpolation.
+
+The regenerated overlays use **45% color / 55% background**. Instantaneous maps
+use all saved, locally valid tissue fits, retaining tracking-confidence, image-edge,
+neighbor-count, conditioning and positive-Jacobian gates. Whole-record/control
+acceptance is displayed separately rather than removing locally valid samples.
+Full-record maps use all finite saved summaries. This broadens the descriptive
+view without changing the original analyses or promoting estimates to validated
+results. Grey dots mark visible tracks with no usable value, or estimates lacking
+the qualification specified by the panel.
+
+Heatmaps copy the exact scalar from the nearest **valid source for each field**,
+within **12 native pixels (2.54 µm)**, on a 2px display raster. They are expanded to
+native pixels and clipped to the tissue mask. An unavailable center no longer
+blocks a nearby valid source. This bounded spatial display interpolation does
+not create point trajectories, average values, or establish 2px mechanical
+resolution. Areas without a valid source within the bound remain uncolored;
+literal gap-free measurements cannot be guaranteed from the saved data.
+Signed-distance interpolation supplies intermediate tissue silhouettes; acquired
+masks remain exact. Previous fixed color scales are retained for comparison
+(originally pooled 99th-percentile limits), with explicit saturation labels and
+counts; cyclic phase/direction use full ranges.
+`manifest.json` and `frame_statistics.csv` preserve limits, extrema, coverage and
+saturation counts. Uncolored gaps mean unavailable values, not zero deformation;
+inference-window/control geometry can contribute to their shape.
+
+Previously masked phase/direction estimates are derived from existing fitted
+coefficients and labeled exploratory; the originally qualified values agree
+exactly. Zero-amplitude phases and degenerate axes remain undefined. Additional
+defined angles may still be unstable or noise-dominated. Original qualification
+masks remain unchanged and are shown with grey dots. Available-control floors
+take the maximum existing component; when checks are missing, these are lower
+bounds on uncertainty, not evidence that the missing checks passed.
+
+Rotation includes bulk motion and is not fluid vorticity. Rotation and non-affine
+residuals remain descriptive without feature-specific validation. A passed
+cycle-response test does not validate every instantaneous component. These are
+overlays of existing 2D image kinematics, not new cell stiffness/stress estimates.
+
+```sh
+rtk proxy make test-mechanics-videos
+rtk proxy .venv/bin/python scripts/render_mechanics_videos.py
+rtk proxy .venv/bin/python scripts/verify_mechanics_videos.py
+```
+
+The renderer requires `--replace` to regenerate a completed video set. It reuses
+the saved tracking, deformation fits and C++ context video. Sparse residual
+evaluation at saved fits matches their original time-RMS summaries and passes
+48 independent direct neighborhood checks. One RAM cache shares decoded frames
+and spatial lookups; at most three single-thread encoders run simultaneously.
+No GPU inference or mechanics refit is required. Ten tests cover physical
+identities, display interpolation, residuals, bounded valid-source lookup,
+undefined angles, missing controls and opacity. Verification independently
+checks all locally valid strain observations, 11,749 panel/frame records and
+2,000 preview pixels (including qualification marks), plus source/output hashes
+and video frame counts/timing. The manifest records render time and previous/new
+tissue coverage for each panel; `verification.json` records actual check counts.
+
+The denser overlays retain their source coverage at the updated opacity. Instantaneous
+strain/rotation/area/residual overlays cover **99.94% of the tissue mask on
+average** (minimum 99.55% over display frames), versus 81.06% previously.
+Full-record fitted summaries average 99.62% coverage. These are display-coverage
+fractions, not independently measured area or control-qualified fractions.
+Verification passed for all 12 movies, 259,915 locally valid strain observations,
+48 direct residual calculations, all panel/frame records and both pixel audits.
+
 ## Boundary-driven FEM pilot in the native 0.5 Hz crop
 
 The [FEM results folder](output/native_crop/0p5_hz_full_tissue/fem/)
@@ -1008,6 +1105,74 @@ geometry, point roles, masks and control scales. Hashes pin the inputs and
 artifacts. Verification independently assembles the elasticity problem,
 checks boundary interpolation by QR, reconstructs the held-out scores, and
 checks Green strain from direct triangle maps and the rendered video timing.
+
+## Native-crop cell segmentation versus existing tracks
+
+The completed image-only cell-correspondence analysis is in
+`output/native_crop/0p5_hz_full_tissue/cell_correspondence/`. Start with
+`cell_track_overlay.mp4`, `01_cell_alignment.png`, `02_identity_retention.png`,
+`03_localization.png`, `04_motion_correspondence.png`, and `REPORT.txt`.
+
+All 64 acquired raw16 images are segmented at native resolution using green
+membranes and red nuclear seeds, with the existing 800px source context. Nuclear
+threshold and resolution controls reject unstable masks. Primary outlines also
+require >=70% membrane support and complete coverage within the displayed ROI.
+These are conservative, automatically screened cell cross-section candidates;
+sections without a detected nucleus can remain unresolved. There is no expert
+annotation accuracy estimate. Independent red-image matching and green-outline
+agreement establish reference identities without TAP input; uncertain identities
+are never counted as point crossings.
+
+The initial cohort contains **766 points in 31 candidate cells**. Across frames
+1–63, only **26.97%** of possible point observations have sufficiently supported
+cell identities and unambiguous membership. Within that selected subset,
+**99.846%** retain their initial cell assignment. This conditional fraction is
+not a whole-video tracking accuracy estimate; identity coverage is weakest at
+large excursions. All unavailable states are retained and plotted.
+
+Area-normalized point enrichment averages **1.019 near membranes** and
+**0.972 inside nuclear masks**, where 1 means area-proportional occupancy.
+Initial-lattice and known-motion controls are provided; changing mask coverage
+and image texture prevent a mechanical interpretation of these ratios alone.
+The primary matched motion comparison uses **113 anchors across 25 cells**:
+across-minus-within harmonic mismatch is **-0.0534px RMS**, with a conditional
+128px spatial-block interval **[-0.2546, 0.1827]**. Positive would favor within-cell
+similarity. Only seven blocks support this descriptive interval; there are too
+few 256px blocks for an interval. No consistent extra within-cell similarity is
+established. Origin shifts, alternate tracking windows, segmentation/matching
+settings, omitted cycles, and ten membership snapshots are retained.
+
+Pairs stay in one tracking window and match separation, direction, tissue
+position, image intensity/texture and tracking quality. Broad image-motion
+variation is removed before the primary comparison. Primary pairs are selected
+from initial image labels, without requiring favorable subsequent retention.
+No cell stiffness, stress, viscosity or 3D volume is inferred.
+
+```sh
+rtk proxy make test-native-cells
+rtk proxy .venv/bin/python scripts/native_cell_images.py
+rtk proxy .venv/bin/python scripts/analyze_native_cells.py
+rtk proxy .venv/bin/python scripts/present_native_cells.py
+rtk proxy .venv/bin/python scripts/verify_native_cells.py
+```
+
+Initial preparation and analysis refuse to overwrite completed stages. Explicit
+`--reuse-segmentation` rechecks identities using hash-verified cached masks;
+`--refresh` recomputes numerical analysis from verified inputs. Presentation
+regenerates its own derived artifacts. The overlay contains **64 acquired frames**
+at uniform playback spacing, with actual acquisition timestamps printed;
+analysis uses exact timestamps. Point colors encode initial cell membership and
+remain fixed; gray points were outside the initial accepted-cell cohort.
+
+Existing C++ preparation and TAP results are reused. Raw-plane memory mapping,
+compiled image kernels, cached masks, sparse splines and capped KD-tree queries
+avoid frame-stack exports, GPU reruns and dense all-point distance matrices.
+Numerical analysis took about **9 seconds**, and presentation about **7 seconds**.
+Seventeen tests pass. Independent verification reconstructs **840,000**
+point/status assignments across three tracking conditions, checks all
+**280,000** exported point-frame rows and primary matching constraints, verifies
+hashes, and decodes all video frames. These checks establish computational
+consistency, not biological ground truth.
 
 ## CZI support and data interpretation
 

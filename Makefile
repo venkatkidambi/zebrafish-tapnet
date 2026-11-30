@@ -32,6 +32,14 @@ test-features:
 test-cells:
 	.venv/bin/python tests/test_cell_correspondence.py
 
+.PHONY: test-native-cells
+test-native-cells:
+	.venv/bin/python -m unittest discover -s tests -p 'test*cell*.py'
+
+.PHONY: test-mechanics-videos
+test-mechanics-videos:
+	.venv/bin/python tests/test_mechanics_videos.py
+
 test-tracking-bias:
 	.venv/bin/python tests/test_tracking_bias.py
 
