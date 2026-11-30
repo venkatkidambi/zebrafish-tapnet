@@ -20,6 +20,7 @@ motion/structure analyses, auditing, and tests.
 | `output/clustering/`, `output/features/`, `output/cell_correspondence/` | Existing 0.5 Hz analyses and reports. |
 | `output/crowding/` | Descriptive point-spacing and exploratory tracking-grid diagnostics for 0.5 Hz. |
 | [output/tracking_bias/0p5_hz/](output/tracking_bias/0p5_hz/REPORT.txt) | Controlled image-shift and stationary-image audit confirming spatial grid bias in the tested 0.5 Hz tracks. |
+| [output/tracking_corrections/0p5_hz/](output/tracking_corrections/0p5_hz/REPORT.txt) | Small correction benchmark with finer-stage/finer-initialization candidates, additional shifts and known-motion controls. |
 | `build/`, `checkpoints/`, `.venv/` | Local build products, model weights and Python environment. |
 
 The [force manifest](data/raw/force/manifest.json) maps each original export to
@@ -425,6 +426,56 @@ make test-tracking-bias
 The first script resumes only matching code/settings. The verifier checks
 coordinates, input/output hashes, baseline reproduction and numerical summaries;
 it also checks supplemental sensitivity results when present.
+
+## 0.5 Hz correction benchmark
+
+The [correction report](output/tracking_corrections/0p5_hz/REPORT.txt) and
+[comparison figure](output/tracking_corrections/0p5_hz/correction_benchmark.png)
+compare three configurations on the same 384 point IDs and all 379 inputs:
+the original official multiresolution mean, the finest refinement output alone,
+and an experimental initialization/refinement at 512 pixels. The checkpoint,
+image input, queries and temporal context are held fixed. Only acquired-frame
+positions enter real-video comparisons.
+
+| Configuration | Median disagreement after +30px shift | After +15px shift | Median apparent motion on stationary image |
+| --- | ---: | ---: | ---: |
+| Original multiresolution mean | 8.02 px | 6.07 px | 1.66 px |
+| Finest refinement output | 6.87 px | 5.06 px | 1.15 px |
+| 512px initialization | 0.32 px | 3.07 px | 1.62 px |
+
+Shifts apply to both axes; positions are restored before comparison. These
+summaries include all 384 points to avoid masking errors through confidence
+filtering. Matched visible-support summaries are also saved. The finer initial
+grid reduces sensitivity but introduces a 30-source-pixel periodic pattern;
+the added 15-pixel shifts expose this residual bias. Neither candidate establishes
+cell-scale biological tracking accuracy, so production tracks remain unchanged.
+
+Known integer translations of one image over 83 frames provide a second
+ground-truth image-motion control. Raw-image Lucas–Kanade tracking provides a
+separate, exploratory comparison, initialized only from the original queries.
+Strict forward/backward, two-window, contrast and correlation gates retain
+only 226 noninitial point observations (0.93%, across 45 point IDs), mostly
+near cycle returns. Its results cannot establish whole-cycle accuracy.
+
+The two neural paths share CNN features. A per-frame initializer workspace is
+limited to 16 frames without splitting temporal refinement; equivalence checks
+against Google's ordinary forward pass and the completed unbounded pilot
+controls verify this optimization. The incomplete pilot is retained under
+`output/tracking_corrections/pilot_unbounded_0p5_hz/` with an interruption note.
+The C++ pipeline and the existing movies, tracks and biological analyses are
+preserved. Reproduce in a fresh output directory:
+
+```sh
+make test-tracking-corrections
+.venv/bin/python scripts/benchmark_tracking_corrections.py --output output/tracking_corrections/new_0p5_hz
+.venv/bin/python scripts/benchmark_image_motion.py --output output/tracking_corrections/new_0p5_hz
+.venv/bin/python scripts/analyze_tracking_corrections.py output/tracking_corrections/new_0p5_hz
+.venv/bin/python scripts/verify_tracking_corrections.py output/tracking_corrections/new_0p5_hz
+```
+
+The GPU script can resume an incomplete run with identical code and inputs.
+Use a fresh directory to reproduce a completed report. No full dense rerun is
+performed by these commands.
 
 ## 0.5 Hz kinematic analysis
 
