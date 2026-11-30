@@ -888,6 +888,14 @@ No old-track coverage filter or central-square exclusion selects these points.
 The 8px sampling lattice and an 8px boundary allowance are explicit; this is
 not individual-cell segmentation or literal tracking of every image pixel.
 
+A separate [points-only video](output/native_crop/0p5_hz_full_tissue/tracked_full_tissue_points_only.mp4)
+shows the same point identities, colors, visibility gates and 379-frame timing
+on a solid black **512×512** field, without microscopy, heatmaps or text.
+The original video is unchanged. Generate it with
+`rtk proxy .venv/bin/python scripts/render_points_only.py` (`--replace` to overwrite
+that derivative). Its JSON records input/output hashes and verifies that all
+64 acquired-frame point counts match the original preview.
+
 Four overlapping native **512px inference windows** have 256px cores. Real
 surrounding source pixels provide context for the entire display field.
 Duplicate queries in the overlaps test sensitivity to window context and let
@@ -1055,6 +1063,68 @@ Full-record fitted summaries average 99.62% coverage. These are display-coverage
 fractions, not independently measured area or control-qualified fractions.
 Verification passed for all 12 movies, 259,915 locally valid strain observations,
 48 direct residual calculations, all panel/frame records and both pixel audits.
+
+## Native-crop neighbor phase video
+
+The [three-panel phase video](output/native_crop/0p5_hz_full_tissue/mechanics/neighbor_phase/neighbor_phase_heatmaps.mp4)
+and [report](output/native_crop/0p5_hz_full_tissue/mechanics/neighbor_phase/README.txt)
+compare signed point-motion oscillations at 0.5 Hz. The panels show point phase
+relative to nearby points, agreement with those neighbors, and phase relative
+to a fixed crop-wide mean-motion reference. The overlay retains 45% opacity.
+
+Every trajectory is projected onto one fixed common oscillation axis, 44.665°
+clockwise from image x. Fits use intercept, drift, cosine and sine on the **64
+acquired observations**. Phase does not come from speed or strain magnitude.
+The primary neighborhood is a fixed initial radius of **32px / 6.762µm**,
+excluding the center itself. Its reference is a Gaussian-distance-weighted
+circular mean of tested neighbor phases, requiring at least six neighbors and
+a resultant magnitude of at least 0.5. Additional 16/48px neighborhoods test
+scale sensitivity. Positive point-minus-reference phase means a later peak;
+90° corresponds to 0.5s, modulo the 2s cycle. Exactly ±180° has ambiguous lead/lag.
+
+The agreement score is mean cosine of pairwise phase difference: +1 in phase,
+−1 anti-phase, and 0 for quarter-cycle or mixed phases. It is not spectral
+coherence or a measure of causal coupling. The reference for the third panel
+is the fixed 2,566-point cohort's mean motion, not force or area change. Camera
+and actuator recordings are not yet synchronized.
+
+There are **2,480 tested points** with a local reference at the primary radius.
+Their median absolute local phase difference is **0.242°**, the 95th percentile
+is **0.720°**, and the median sensitivity envelope is **2.840°**. None exceed
+both the conservative envelope and the direct perturbation sensitivity;
+the same conclusion holds at 16/48px. All 52,915 retained neighbor pairs differ
+by less than 10°. These data show near-in-phase projected motion; they do not
+resolve local propagation delays above the specified tracking sensitivity.
+The sensitivity envelope is an operational check, not a confidence interval.
+
+For a denser descriptive video, **3,011 identifiable center fits** with usable
+neighbor references are displayed, with incomplete support marked in gray.
+These additional centers never enter the tested neighbor reference or the
+reported tested-subset conclusions. Missing/weak phases and undersampled or
+canceling references remain unavailable. Colors are fixed full-record values
+moving with the tissue; interpolated video frames add no observations. Shared
+forcing, response geometry and correlated tracking errors can affect phase;
+no cell coupling, force lag or viscoelastic modulus is inferred.
+
+The [diagnostic figure](output/native_crop/0p5_hz_full_tissue/mechanics/neighbor_phase/phase_diagnostics.png)
+shows the reference motion, a magnified phase distribution, and phase versus
+sensitivity. The folder also contains point/pair arrays, a CSV, source hashes,
+and independent verification. Sparse neighborhood graphs avoid all-pairs work;
+analysis uses existing tracks and takes about 3 seconds, with no inference rerun.
+
+```sh
+rtk proxy make test-neighbor-phase
+rtk proxy .venv/bin/python scripts/analyze_neighbor_phase.py
+rtk proxy .venv/bin/python scripts/render_neighbor_phase.py
+rtk proxy .venv/bin/python scripts/present_neighbor_phase.py
+rtk proxy .venv/bin/python scripts/verify_neighbor_phase.py
+```
+
+The analysis/renderer require `--replace` to overwrite their completed outputs.
+Seven synthetic tests check lag sign, drift, irregular sampling, angular wrap,
+anti-phase behavior, cancellation, weak signals and descriptive/reference
+separation. Artifact verification checks 300 direct neighborhood calculations,
+52,915 pairs, 3,000 preview pixels and all 379 video frames' metadata/timing.
 
 ## Boundary-driven FEM pilot in the native 0.5 Hz crop
 

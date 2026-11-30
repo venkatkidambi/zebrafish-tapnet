@@ -40,6 +40,10 @@ test-native-cells:
 test-mechanics-videos:
 	.venv/bin/python tests/test_mechanics_videos.py
 
+.PHONY: test-neighbor-phase
+test-neighbor-phase:
+	.venv/bin/python tests/test_neighbor_phase.py
+
 test-tracking-bias:
 	.venv/bin/python tests/test_tracking_bias.py
 
