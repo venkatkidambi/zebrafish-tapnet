@@ -22,6 +22,7 @@ motion/structure analyses, auditing, and tests.
 | [output/tracking_bias/0p5_hz/](output/tracking_bias/0p5_hz/REPORT.txt) | Controlled image-shift and stationary-image audit confirming spatial grid bias in the tested 0.5 Hz tracks. |
 | [output/tracking_corrections/0p5_hz/](output/tracking_corrections/0p5_hz/REPORT.txt) | Small correction benchmark with finer-stage/finer-initialization candidates, additional shifts and known-motion controls. |
 | [output/native_crop/0p5_hz_marked/](output/native_crop/0p5_hz_marked/REPORT.txt) | Native 512px crop, controlled tracking benchmark, independent image comparison and experimental local tracking preview. |
+| [output/native_crop/0p5_hz_full_tissue/](output/native_crop/0p5_hz_full_tissue/REPORT.txt) | Expanded tracking over the entire visible tissue in that crop, acquired/interpolated comparison, dense controls and multiscale deformation reliability. |
 | `build/`, `checkpoints/`, `.venv/` | Local build products, model weights and Python environment. |
 
 The [force manifest](data/raw/force/manifest.json) maps each original export to
@@ -875,6 +876,138 @@ its 64 shared audit trajectories reproduce exactly. The final verifier passes
 90 scalar distribution checks in addition to the 85 analysis invariants.
 `make test-native-crop` checks real-context shift geometry, positive half-up
 display rounding and independent subpixel correspondence on known motion.
+
+## Full visible tissue and mechanics in the native crop (0.5 Hz)
+
+The newer [full-tissue preview](output/native_crop/0p5_hz_full_tissue/tracked_full_tissue.mp4)
+keeps the original source ROI, x=[365,877), y=[320,832), and samples its complete
+green-fluorescence tissue outline. **2,892 seeds** start inside the displayed
+field, compared with 1,180 in the earlier central-patch experiment. There are
+**4,375 unique source-lattice seeds** including a 96px halo for entering tissue.
+No old-track coverage filter or central-square exclusion selects these points.
+The 8px sampling lattice and an 8px boundary allowance are explicit; this is
+not individual-cell segmentation or literal tracking of every image pixel.
+
+Four overlapping native **512px inference windows** have 256px cores. Real
+surrounding source pixels provide context for the entire display field.
+Duplicate queries in the overlaps test sensitivity to window context and let
+each local affine neighborhood use predictions from a single window. Point
+identities are never switched between windows during playback. The C++ reader
+renders one **800px lossless context** clip; all 379 frames match the original
+CZI display/interpolation formula exactly. The viewing derivative retains the
+512px image and appends a 56px footer so captions cover no tissue.
+
+The 256-query pilot compares inference on 64 acquired frames with inference
+on 379 interpolated inputs, using identical physical queries and windows.
+Acquired input retains **97.90%** of acquired audit observations versus
+**94.72%** with interpolated input, with similar independent image-comparison
+errors (1.260 vs 1.284px median) and about 4.7× shorter pilot runtime.
+The expanded run therefore uses **acquired frames**. Intermediate video
+positions are explicitly labeled linear display interpolation; both endpoint
+observations must pass confidence and tracking-window edge gates.
+
+Across acquired frames, at least **99.63%** of a 4px sample of the independently
+segmented tissue is within 12px of a displayed point; the mean is 99.95%.
+The minimum for the 32px display-border band is 99.23%. This demonstrates
+spatial coverage, not biological tracking accuracy. Point visibility and
+coverage gaps are retained per frame rather than silently filled.
+
+The dense controls include both signs of the 8px origin shift, stationary
+images, known translations, and a known small stretch/shear deformation.
+Local affine fits with free translation use 32/48/64px radii, corresponding to
+13.5/20.3/27.0µm gauge diameters. They estimate objective Green strain,
+projected area change, polar rotation and a patch-fit non-affine residual.
+Harmonic fits use original timestamps, a 0.5Hz response, intercept and drift.
+
+Reliability combines geometric/visibility support, origin sensitivity,
+synthetic-control error, duplicate-window differences and a stricter confidence
+gate. A response must exceed twice the operational sensitivity floor; this
+floor is not a statistical confidence bound. Passing the complete control set
+also requires a separate-window context check; estimates where that comparison
+is unavailable remain explicitly provisional. Omitted-cycle fits assess
+repeatability, and spatial contrast is measured relative to a whole-ROI
+affine response. The maps retain unsupported regions explicitly. Different
+window sizes measure different spatial averages. No stress, modulus,
+viscosity, force phase or biological cell identity is inferred.
+
+All outputs and qualifications are in the [report](output/native_crop/0p5_hz_full_tissue/REPORT.txt).
+Supplemental figures show [rotation and non-affine residuals](output/native_crop/0p5_hz_full_tissue/mechanics/rotation_and_nonaffine.png),
+[area response and phase](output/native_crop/0p5_hz_full_tissue/mechanics/area_response.png),
+and [directional strain components](output/native_crop/0p5_hz_full_tissue/mechanics/strain_components.png).
+Each also has a PDF. Rotation and residual maps are descriptive: the strain
+acceptance criteria do not validate those features. Area phase retains its
+separate saved acceptance mask. See [figure notes](output/native_crop/0p5_hz_full_tissue/mechanics/SUPPLEMENTAL_FIGURES.txt).
+These plots reuse the saved arrays without tracking or mechanics refitting.
+The previous central-crop benchmark and full-frame production results remain
+available. Source-coordinate IDs, overlap membership, image masks, control
+trajectories and exact hashes are retained for review.
+
+```sh
+rtk proxy make test-full-tissue test-features
+# Preparation requires a new root; identical inference runs resume safely.
+rtk proxy .venv/bin/python scripts/track_full_tissue.py --phase prepare
+rtk proxy .venv/bin/python scripts/track_full_tissue.py --phase audit --sampling acquired
+rtk proxy .venv/bin/python scripts/track_full_tissue.py --phase audit --sampling interpolated
+rtk proxy .venv/bin/python scripts/check_full_tissue.py
+rtk proxy .venv/bin/python scripts/check_full_tissue.py --compare
+rtk proxy .venv/bin/python scripts/track_full_tissue.py --phase dense --sampling acquired \
+  --cases baseline,plus8,minus8,frozen,translation,affine
+rtk proxy .venv/bin/python scripts/render_full_tissue.py
+rtk proxy .venv/bin/python scripts/full_tissue_mechanics.py
+rtk proxy .venv/bin/python scripts/present_full_tissue.py
+rtk proxy .venv/bin/python scripts/verify_full_tissue.py
+rtk proxy .venv/bin/python scripts/plot_full_tissue_components.py
+```
+
+## Boundary-driven FEM pilot in the native 0.5 Hz crop
+
+The [FEM results folder](output/native_crop/0p5_hz_full_tissue/fem/)
+contains a [three-panel video](output/native_crop/0p5_hz_full_tissue/fem/fem_analysis.mp4),
+[validation figures](output/native_crop/0p5_hz_full_tissue/fem/fem_validation.png),
+[model comparison](output/native_crop/0p5_hz_full_tissue/fem/material_model_comparison.png),
+and a [complete report](output/native_crop/0p5_hz_full_tissue/fem/REPORT.txt).
+The movie shows measured track displacements, uniform-FEM predicted deformation,
+and error at withheld interior points. All three columns show the same time.
+Each tissue panel retains native 512px scale. Only the 64 acquired times are
+solved; the 379-frame viewing video labels intermediate display interpolation.
+
+The primary model uses **508 nodes and 799 P1 triangles**, with measured
+displacements prescribed on the full boundary of the initial tissue patch.
+Boundary observations and **1,567 interior validation locations** use disjoint
+point IDs, separated by a spatial guard band. Whole-patch rigid motion is fitted
+using boundary observations only. Displacements are anchored to query locations
+at the first acquired frame. Entering material outside the initial patch is not
+silently incorporated into this fixed material mesh.
+
+Uniform plane-stress elasticity gives **1.005 µm interior RMS error**. Mesh,
+boundary-interpolation, tracking-origin, alternate-window and 2D constitutive
+assumptions are tested. A finite-deformation St Venant–Kirchhoff check gives
+**1.018 µm RMS**. A four-band model reduces joint spatial/cycle holdout errors
+by **8.7–11.1%**, but its relative stiffness contrasts depend on regularization
+and parameter bounds. This is an exploratory predictive comparison, not a
+validated biological stiffness map. A narrower boundary band and stricter
+confidence scenario lack sufficient boundary support and are recorded as
+unavailable rather than passed checks.
+
+The solver uses vectorized element assembly and compiled SciPy/SuperLU sparse
+factorizations reused across frames; the final analysis, controls and model
+comparisons took **12.3 seconds** on four CPU threads. It requires no additional
+GPU tracking or package installation. The C++ image pipeline is unchanged.
+No physical stress, absolute modulus, viscosity or force-phase estimate is made.
+
+```sh
+rtk proxy make test-fem
+rtk proxy .venv/bin/python scripts/analyze_fem.py
+rtk proxy .venv/bin/python scripts/render_fem.py
+rtk proxy .venv/bin/python scripts/verify_fem.py
+```
+
+The analysis refuses to overwrite a completed result without `--recompute`.
+`model.npz` and `point_validation.csv` retain predictions, observed positions,
+geometry, point roles, masks and control scales. Hashes pin the inputs and
+artifacts. Verification independently assembles the elasticity problem,
+checks boundary interpolation by QR, reconstructs the held-out scores, and
+checks Green strain from direct triangle maps and the rendered video timing.
 
 ## CZI support and data interpretation
 
