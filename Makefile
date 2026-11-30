@@ -6,7 +6,7 @@ endif
 CXXFLAGS ?= -O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic
 LDLIBS += $(shell xml2-config --libs)
 
-.PHONY: all split test test-tracking test-analysis test-features test-cells test-tracking-bias test-tracking-corrections
+.PHONY: all split test test-tracking test-analysis test-features test-cells test-tracking-bias test-tracking-corrections test-native-crop
 all: build/czi-video
 
 split: build/czi-video
@@ -37,3 +37,6 @@ test-tracking-bias:
 
 test-tracking-corrections:
 	.venv/bin/python tests/test_tracking_corrections.py
+
+test-native-crop:
+	.venv/bin/python tests/test_native_crop.py

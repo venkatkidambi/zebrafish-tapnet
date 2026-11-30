@@ -1,0 +1,23 @@
+{
+  "screenshot_name": "Screenshot 2026-11-30 at 11.34.21 AM.png",
+  "screenshot_shape_hwc": [
+    832,
+    834,
+    3
+  ],
+  "rectangle_pixel_centers": [
+    72.5,
+    53.0,
+    467.0,
+    447.5
+  ],
+  "display_origin_xy": [
+    1,
+    1
+  ],
+  "display_width": 832,
+  "matched_video_frame": 378,
+  "green_correlation": 0.9957832735022922,
+  "video_sha256": "4eda674ab704814ba6f889d287a085f269c6f516a486d2063cf66563cee4249d",
+  "provenance": "Measurements recorded during successful screenshot reads in this session: orange-line row/column detection and green-channel comparison against all acquired frames plus video frames 355-378. The Desktop screenshot became unavailable before crop preparation; these recorded measurements retain the selected location. Screenshot bytes were not hashed before disappearance. Crop coordinates remain reproducible from this record."
+}

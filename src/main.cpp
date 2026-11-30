@@ -227,6 +227,7 @@ struct Options {
     std::string input,output,encoder="auto",mode="linear",ffmpeg="ffmpeg",segments,timestampOutput,planeIndexOutput;
     double fps=10;
     int factor=6, downsample=1, limit=0, channel=-1, threads=4, start=0, end=-1;
+    int cropX=0,cropY=0,cropW=0,cropH=0;
     bool inspect=false, acquisitionFps=false;
 };
 static void help() {
@@ -238,6 +239,7 @@ static void help() {
       "  --mode linear|motion  Fast native blend or FFmpeg motion compensation\n"
       "  --encoder auto|h264_videotoolbox|libx264|ffv1\n"
       "  --downsample N     Integer spatial box reduction (default 1)\n"
+      "  --crop X,Y,W,H     Fixed source-pixel rectangle, before spatial reduction\n"
       "  --channel N        One channel in grayscale (default: color composite)\n"
       "  --limit N          Process only first N source frames\n"
       "  --start N          First source frame ordinal, zero-based (default 0)\n"
@@ -263,6 +265,16 @@ static Options options(int argc,char** argv) {
             else if (a=="--segments") o.segments=v;
             else if (a=="--timestamps") o.timestampOutput=v;
             else if (a=="--plane-index") o.planeIndexOutput=v;
+            else if (a=="--crop") {
+                std::istringstream values(v);std::string field;std::vector<int> parts;
+                while (std::getline(values,field,',')) {
+                    size_t used=0;int value=std::stoi(field,&used);
+                    need(used==field.size(),"Invalid crop integer");parts.push_back(value);
+                }
+                need(parts.size()==4 && !v.empty() && v.back()!=',',"Crop requires X,Y,W,H");
+                o.cropX=parts[0];o.cropY=parts[1];o.cropW=parts[2];o.cropH=parts[3];
+                need(o.cropX>=0 && o.cropY>=0 && o.cropW>0 && o.cropH>0,"Invalid crop bounds");
+            }
             else if (a=="--fps") {
                 o.acquisitionFps=v=="acquisition";
                 if (!o.acquisitionFps) {o.fps=std::stod(v,&consumed);need(consumed==v.size(),"Invalid fps");}
@@ -389,21 +401,22 @@ static std::map<int,Lut> luts(const Dataset& d,int channel) {
     }
     need(!result.empty(),"Requested channel does not exist"); return result;
 }
-static void render(const Dataset& d,const std::map<int,size_t>& channels,const std::map<int,Lut>& tables,int down,std::vector<uint8_t>& dst) {
-    int w=d.width/down,h=d.height/down;
+static void render(const Dataset& d,const std::map<int,size_t>& channels,const std::map<int,Lut>& tables,const Options& o,std::vector<uint8_t>& dst) {
+    int down=o.downsample,w=o.cropW/down,h=o.cropH/down;
     bool first=true;
     for (const auto& [c,lut]:tables) {
         auto* src=reinterpret_cast<const uint16_t*>(d.file.at(channels.at(c),size_t(d.width)*d.height*2));
         if (down==1) {
-            for (size_t i=0,n=size_t(w)*h;i<n;++i) {
-                const auto& rgb=lut[src[i]];
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                size_t i=size_t(y)*w+x;
+                const auto& rgb=lut[src[size_t(y+o.cropY)*d.width+x+o.cropX]];
                 for (int k=0;k<3;++k) dst[3*i+k]=first ? rgb[k] : uint8_t(std::min(255,int(dst[3*i+k])+rgb[k]));
             }
         } else {
             for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
                 uint64_t sum=0;
                 for (int dy=0;dy<down;++dy) for (int dx=0;dx<down;++dx)
-                    sum+=src[size_t(y*down+dy)*d.width+x*down+dx];
+                    sum+=src[size_t(o.cropY+y*down+dy)*d.width+o.cropX+x*down+dx];
                 const auto& rgb=lut[(sum+down*down/2)/(down*down)];size_t i=(size_t(y)*w+x)*3;
                 for (int k=0;k<3;++k) dst[i+k]=first ? rgb[k] : uint8_t(std::min(255,int(dst[i+k])+rgb[k]));
             }
@@ -513,11 +526,11 @@ static void encodeClip(const Dataset& d,const Options& o,const Clip& clip,const 
     size_t n=clip.end-clip.begin,count=(n-1)*o.factor+1;
     need(o.mode!="motion" || n>=2,"Motion mode requires at least two source frames");
     std::cerr<<"Output: "<<o.output<<"; source ["<<clip.begin<<','<<clip.end<<"), "<<count<<" frames at "<<o.fps*o.factor<<" fps; "<<o.mode<<", "<<codec<<"\n";
-    EncoderPipe sink(o,d.width/o.downsample,d.height/o.downsample,count,codec);
+    EncoderPipe sink(o,o.cropW/o.downsample,o.cropH/o.downsample,count,codec);
     auto it=d.frames.find(d.frames.begin()->first+int(clip.begin));
-    render(d,it->second,tables,o.downsample,previous);sink.write(previous);++it;
+    render(d,it->second,tables,o,previous);sink.write(previous);++it;
     for (size_t i=1;i<n;++i,++it) {
-        render(d,it->second,tables,o.downsample,next);
+        render(d,it->second,tables,o,next);
         if (o.mode=="linear") for (int k=1;k<o.factor;++k) {blend(previous,next,mixed,k,o.factor);sink.write(mixed);}
         sink.write(next);previous.swap(next);
     }
@@ -541,8 +554,10 @@ int main(int argc,char** argv) {
         if (!o.timestampOutput.empty()) publishText(o.timestampOutput,timestampsCsv(d));
         if (!o.planeIndexOutput.empty()) publishText(o.planeIndexOutput,planeIndexJson(d,o.input));
         if (o.inspect || o.output.empty()) return 0;
-        need(d.width%o.downsample==0 && d.height%o.downsample==0,"Downsample factor must divide both dimensions");
-        int w=d.width/o.downsample,h=d.height/o.downsample;
+        if (!o.cropW) {o.cropW=d.width;o.cropH=d.height;}
+        need(o.cropX<=d.width && o.cropY<=d.height && o.cropW<=d.width-o.cropX && o.cropH<=d.height-o.cropY,"Crop outside source image");
+        need(o.cropW%o.downsample==0 && o.cropH%o.downsample==0,"Downsample factor must divide both crop dimensions");
+        int w=o.cropW/o.downsample,h=o.cropH/o.downsample;
         need(w>=1 && h>=1 && (o.mode!="motion" || (w>=32 && h>=32)),"Output too small for selected mode");
         std::vector<Clip> clips;
         if (!o.segments.empty()) clips=readClips(o.segments,d.frames.size());
@@ -574,6 +589,8 @@ int main(int argc,char** argv) {
                 <<"{\n  \"source\": "<<jsonString(fs::absolute(o.input).string())
                 <<",\n  \"source_bytes\": "<<d.file.size<<",\n  \"source_frames\": "<<d.frames.size()
                 <<",\n  \"width\": "<<w<<",\n  \"height\": "<<h
+                <<",\n  \"source_width\": "<<d.width<<",\n  \"source_height\": "<<d.height
+                <<",\n  \"crop_xywh\": ["<<o.cropX<<','<<o.cropY<<','<<o.cropW<<','<<o.cropH<<']'
                 <<",\n  \"interpolation\": "<<jsonString(o.mode)<<",\n  \"factor\": "<<o.factor
                 <<",\n  \"timing\": "<<jsonString(o.acquisitionFps ? "Constant playback spacing matched to each selected acquisition time span; no physical-time resampling" : "User-selected playback rate")
                 <<",\n  \"segments\": [\n";

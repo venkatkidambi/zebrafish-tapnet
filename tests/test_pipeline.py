@@ -136,6 +136,33 @@ class Pipeline(unittest.TestCase):
         raw = self.convert("--downsample", 2)
         self.assertEqual(raw, bytes([128])*12)
 
+    def test_crop_preserves_source_rows_colors_and_interpolation(self):
+        green = [257*(10*y+x) for y in range(6) for x in range(8)]
+        red = [257*(100+10*y+x) for y in range(6) for x in range(8)]
+        fixture(self.source, [[green, red], [red, green]], w=8, h=6)
+        raw = self.convert("--crop", "2,1,4,4", "--factor", 2)
+        first = b"".join(bytes([red[y*8+x]//257,green[y*8+x]//257,0]) for y in range(1,5) for x in range(2,6))
+        last = b"".join(bytes([green[y*8+x]//257,red[y*8+x]//257,0]) for y in range(1,5) for x in range(2,6))
+        mid = bytes((a+b+1)//2 for a,b in zip(first,last))
+        self.assertEqual(raw,first+mid+last)
+        self.output=self.root/"crop_downsample.mkv"
+        raw=self.convert("--crop","2,1,4,4","--downsample",2,"--factor",1,"--limit",1)
+        expected=b"".join(bytes([106+10*y+x,6+10*y+x,0]) for y in [1,3] for x in [2,4])
+        self.assertEqual(raw,expected)
+
+    def test_crop_rejects_bad_bounds_and_records_transform(self):
+        fixture(self.source,[[0],[65535]],w=8,h=6,timestamps=[0,.1])
+        for crop in ["-1,0,4,4","0,0,0,4","5,1,4,4","0,4,4,4","0,0,4","0,0,4,4,","0,0,4oops,4"]:
+            self.run_tool(self.output,"--crop",crop,ok=False)
+            self.assertFalse(self.output.exists())
+        csv=self.root/"crop_segments.csv";csv.write_text("label,start_frame,end_frame_exclusive,nominal_hz\nclip,0,2,0.5\n")
+        out=self.root/"crop_clips"
+        self.run_tool(out,"--segments",csv,"--crop","2,1,4,4","--encoder","ffv1","--factor",1)
+        manifest=json.loads((out/"segments.json").read_text())
+        self.assertEqual(manifest["crop_xywh"],[2,1,4,4])
+        self.assertEqual((manifest["source_width"],manifest["source_height"]),(8,6))
+        self.assertEqual((manifest["width"],manifest["height"]),(4,4))
+
     def test_single_frame_and_limit(self):
         fixture(self.source, [[0], [65535]])
         raw = self.convert("--limit", 1, "--factor", 6)

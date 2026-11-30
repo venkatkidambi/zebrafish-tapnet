@@ -11,7 +11,7 @@ motion/structure analyses, auditing, and tests.
 | --- | --- |
 | `sine_frequency_sweep_somites_PSM.czi` | Original microscopy source; its location is retained for existing provenance and commands. |
 | [data/raw/force/](data/raw/force/README.txt) | Original actuator/force CSVs for 0.5, 1, and 2 Hz; metadata and checksum manifest. |
-| `config/` | Frequency segment definitions. |
+| `config/` | Frequency segment definitions and recorded screenshot-to-source crop mapping. |
 | `src/` | C++ CZI reader, splitting and video pipeline. |
 | `scripts/` | Tracking, analysis, presentation and verification tools. |
 | `tests/` | Pipeline and numerical validation. |
@@ -21,6 +21,7 @@ motion/structure analyses, auditing, and tests.
 | `output/crowding/` | Descriptive point-spacing and exploratory tracking-grid diagnostics for 0.5 Hz. |
 | [output/tracking_bias/0p5_hz/](output/tracking_bias/0p5_hz/REPORT.txt) | Controlled image-shift and stationary-image audit confirming spatial grid bias in the tested 0.5 Hz tracks. |
 | [output/tracking_corrections/0p5_hz/](output/tracking_corrections/0p5_hz/REPORT.txt) | Small correction benchmark with finer-stage/finer-initialization candidates, additional shifts and known-motion controls. |
+| [output/native_crop/0p5_hz_marked/](output/native_crop/0p5_hz_marked/REPORT.txt) | Native 512px crop, controlled tracking benchmark, independent image comparison and experimental local tracking preview. |
 | `build/`, `checkpoints/`, `.venv/` | Local build products, model weights and Python environment. |
 
 The [force manifest](data/raw/force/manifest.json) maps each original export to
@@ -121,6 +122,11 @@ build/czi-video sine_frequency_sweep_somites_PSM.czi output/1_hz_original.mkv \
 build/czi-video sine_frequency_sweep_somites_PSM.czi output/1_hz_small.mp4 \
   --start 65 --end 100 --downsample 2 --fps acquisition --factor 6
 
+# Fixed native-resolution region, selected before any spatial reduction.
+build/czi-video sine_frequency_sweep_somites_PSM.czi output/crop_example.mkv \
+  --start 0 --end 64 --crop 365,320,512,512 \
+  --fps acquisition --factor 6 --encoder ffv1
+
 # A complete independent lossless source set, only if needed later.
 build/czi-video sine_frequency_sweep_somites_PSM.czi output/source_clips \
   --segments config/frequency_segments.csv --fps acquisition --factor 1 --encoder ffv1
@@ -184,12 +190,13 @@ differences averaged 1.92–1.93/255; all were below 1.99/255, consistent with H
 encoding differences. The first/last images of all clips were inspected in
 [the contact sheet](output/frequency_split/split_contact_sheet.jpg).
 
-`make test` runs **16 integration tests** with synthetic CZI fixtures and actual
+`make test` runs **19 integration tests** with synthetic CZI fixtures and actual
 FFmpeg encoding/decoding. They cover exact range selection and interpolation,
 segment isolation, active timestamp attachments and spare capacity, malformed
 timestamps, acquisition playback rates, manifests, overlap/out-of-range input
 rejection, batch rollback, overwrite protection, channel colors, spatial
-averaging, motion endpoints, and the existing CZI validation paths.
+averaging, exact source cropping, raw16 plane offsets, motion endpoints, and
+the existing CZI validation paths.
 
 ## Boundary evidence
 
@@ -761,8 +768,8 @@ Eleven synthetic tests cover image segmentation, raster coordinates, overlap
 ambiguity, matching constraints, known response/null cases, sparse affine-field
 removal, equal-cell aggregation and covariate adjustment. The independent audit
 checks 97,360 point/image joins, all saved matching calipers, 296 direct and 170
-adjusted effects, and input/code/artifact hashes. The C++ suite has 17 tests,
-including exact raw16 plane-offset export and overwrite protection.
+adjusted effects, and input/code/artifact hashes. The C++ suite includes exact
+raw16 plane-offset export and overwrite protection.
 
 ## Spatial point crowding (0.5 Hz)
 
@@ -790,6 +797,84 @@ causation. A translated-image control, with unchanged physical query points
 mapped back into the original frame, is the next discriminating check before
 interpreting the clumps or fine-scale mechanics biologically. All diagnostic
 periods (8/15/30/60/120px) are retained; no clustering significance is claimed.
+
+## Native 512px crop benchmark (0.5 Hz)
+
+The screenshot's marked box covers approximately 910 × 910 original pixels.
+The selected **512 × 512 native-pixel** window is centered inside it, at
+zero-based source origin **(365, 320)**; exclusive bounds are **(877, 832)**.
+See [the locator](output/native_crop/0p5_hz_marked/crop_location.png).
+This is a fixed window, with no image resizing, moving crop, or anatomical
+claim that it contains exactly one somite. The field spans about 108.2 µm.
+
+`--crop X,Y,W,H` is implemented in the C++ reader before display rendering and
+optional box reduction. Only the selected source rows/columns are processed.
+For the audit, a 16px context border is retained in a single 544px FFV1 video;
+all 379 frames were verified exactly against the CZI LUT and blend formula.
+Cropping and full verification took 4.53s. The tracking input is the central
+512px square. Quantitative summaries use the 64 original acquisition times.
+
+The benchmark compares BootsTAPIR v2 with initial localization at 512px versus
+256px followed by the final 512px refinement. The latter returns only that
+finest refinement, without averaging predictions across resolutions. Both use
+the same 256 spatially distributed queries, balanced across four phases of a
+4px candidate lattice. Seed eligibility uses the original image tissue mask
+and a provisional motion/border/coverage guard from the earlier tracks.
+This is a selected interior sample, not unbiased coverage of the entire crop.
+
+Controls include a repeated stationary image, known image translations, and
+several shifted crop origins with the same physical queries. Shifts use actual
+neighboring source pixels; predictions are restored to the common source
+coordinates. The 8px and 16px coarse-feature periods are both tested. Real
+origin shifts also change edge context, so these are pipeline sensitivity
+tests rather than a perfectly isolated intervention on one network layer.
+
+An independent image comparator uses 41/61px RGB templates on the acquired
+frames, with fixed smoothing, ambiguity, reverse-closure, texture and cross-window
+agreement gates. Search hints come from the prior image-only regional audit;
+TAP coordinates never initialize or qualify these matches. It accepts 26.7%
+of noninitial observations. It measures local image correspondence, not
+verified biological material trajectories. This comparator differs from the
+earlier green-channel Lucas–Kanade check; their coverage is not comparable.
+
+The 256px-initialized native-crop candidate retains 99.47% of acquired audit
+observations, compared with 73.46% for 512px initialization. Independent image
+displacement disagreement is about 1.22px median for the former, but origin
+sensitivity remains: a (+8,+8)px shift produces 1.43px median disagreement.
+All-point tails, rejected observations, matched support and detailed controls
+are retained in [the report](output/native_crop/0p5_hz_marked/REPORT.txt) and
+`summary.json`. The crop improves the tested pipeline; it does not establish
+cell identities or validate fine-scale strain, crowding or mechanical groups.
+
+The experimental preview uses 1,180 exact legacy 8px seeds inside the guarded
+region. Colors encode initial position, not cell membership. Only currently
+visible predictions are drawn; no missing trajectories are filled. Full-frame
+production videos, tracks and previous analyses remain unchanged.
+
+```sh
+rtk proxy make test test-native-crop
+# Preparation requires a new directory; inference resumes only identical inputs.
+rtk proxy .venv/bin/python scripts/prepare_native_crop.py
+rtk proxy .venv/bin/python scripts/track_native_crop.py --phase audit
+rtk proxy .venv/bin/python scripts/check_native_image_motion.py
+rtk proxy .venv/bin/python scripts/benchmark_native_settings.py --cases all
+rtk proxy .venv/bin/python scripts/analyze_native_crop.py
+rtk proxy .venv/bin/python scripts/benchmark_native_settings.py --phase dense
+rtk proxy .venv/bin/python scripts/render_native_crop.py
+rtk proxy .venv/bin/python scripts/verify_native_crop.py
+```
+
+The GPU runners require Metal access. Features are cached once per resolution
+and input condition; queries use 16-point batches, and only the temporally
+independent initialization cost volume uses 16-frame batches. The full video
+remains together for temporal refinement. Bounded initialization is compared
+directly with the original implementation. Input/output hashes, original
+point IDs, source-coordinate restoration and confidence masks are verified.
+The 1,180-point run took 141.8s and retains 99.50% of acquired observations;
+its 64 shared audit trajectories reproduce exactly. The final verifier passes
+90 scalar distribution checks in addition to the 85 analysis invariants.
+`make test-native-crop` checks real-context shift geometry, positive half-up
+display rounding and independent subpixel correspondence on known motion.
 
 ## CZI support and data interpretation
 
